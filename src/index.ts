@@ -26,7 +26,12 @@ import {
   type PairStats,
   type ReviewOutcome,
 } from "./pair-stats.js";
-import { StatsView, statsLines } from "./stats-view.js";
+import {
+  coverageLines,
+  ReportView,
+  statsLines,
+  terminalLabel,
+} from "./report-view.js";
 import {
   isInherited,
   reviewFile,
@@ -36,12 +41,12 @@ import {
 import { ReviewStore, type Finding } from "./review-store.js";
 import {
   CONFIG_FILE,
-  DEFAULT_REVIEWERS,
+  isRepositoryRoot,
   loadReviewers,
   matchingReviewers,
   reviewerKey,
   type ReviewerConfig,
-  type ReviewerSetup,
+  type SessionSetup,
 } from "./reviewers.js";
 
 const MAX_DELIVERY = 4;
@@ -66,16 +71,23 @@ const DecisionParameters = Type.Object({
 
 interface Checkout {
   root: string;
-  reviewers: readonly ReviewerConfig[];
   baseline?: Promise<TaskBaseline | undefined>;
   capture: AbortController;
 }
 
-interface ReviewTarget {
+interface ReviewLocation {
   file: string;
   fullPath: string;
-  checkout: Checkout | undefined;
+  externalFolder: string | undefined;
+}
+
+interface ReviewScope {
   checkoutFile: string;
+  setup: SessionSetup;
+}
+
+interface ReviewTarget extends ReviewLocation, ReviewScope {
+  checkout: Checkout | undefined;
 }
 
 interface ReviewJob extends ReviewTarget {
@@ -162,6 +174,10 @@ function within(folder: string, target: string): string | undefined {
     : relative;
 }
 
+async function reviewableFile(file: string): Promise<boolean> {
+  return (await realpath(file)) === file && (await stat(file)).isFile();
+}
+
 async function existingFolder(file: string): Promise<string> {
   for (let folder = path.dirname(file); ; folder = path.dirname(folder)) {
     try {
@@ -196,18 +212,12 @@ function acceptedNotice(finding: Finding, reason: string): string {
   return `Pair Programmer accepted: ${located(finding)}\n${finding.evidence}\nReason: ${reason}`;
 }
 
-type SessionSetup =
-  | ReviewerSetup
-  | {
-      kind: "failed";
-      root: string;
-      error: string;
-      reviewers: readonly ReviewerConfig[];
-    };
-
-async function loadSetup(cwd: string): Promise<SessionSetup> {
+async function loadSetup(
+  cwd: string,
+  repositories?: ReadonlyMap<string, readonly ReviewerConfig[]>,
+): Promise<SessionSetup> {
   try {
-    return await loadReviewers(cwd);
+    return await loadReviewers(cwd, repositories);
   } catch (error) {
     return {
       kind: "failed",
@@ -242,13 +252,14 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
   const logging = (async () => {
     logger = await createPairLogger(pi);
   })();
-  const statsView = new StatsView();
+  const reportView = new ReportView();
   const accounting = new SessionAccounting();
   let activeContext: ExtensionContext | undefined;
   const cancelJobs = new Map<AbortController, () => void>();
   let store = new ReviewStore(appendReviewEntry);
   let admission = new FindingAdmission(store);
-  let reviewers: readonly ReviewerConfig[] = DEFAULT_REVIEWERS;
+  let sessionSetup: SessionSetup;
+  const repositories = new Map<string, readonly ReviewerConfig[]>();
   let requestedRoot = process.cwd();
   let root = process.cwd();
   let workspace: WorkspaceChanges | undefined;
@@ -259,6 +270,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
   let baselineSession: string | undefined;
   const checkouts = new Map<string, Checkout>();
   const reportedConfigErrors = new Set<string>();
+  const missingConfigurations = new Set<string>();
   let generation = 0;
   let unresolved = 0;
   let preparing = 0;
@@ -347,7 +359,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
       sessionId: accounting.stats.sessionId,
       reasonCode,
     });
-    statsView.close();
+    reportView.close();
     for (const cancel of cancelJobs.values()) cancel();
     cancelJobs.clear();
     accounting.retain(accounting.stats);
@@ -715,10 +727,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
   ): void {
     const jobs: ReviewJob[] = [];
     const keys = new Set<string>();
-    const matching = matchingReviewers(
-      base.checkoutFile,
-      base.checkout?.reviewers ?? reviewers,
-    );
+    const matching = matchingReviewers(base.checkoutFile, base.setup.reviewers);
     if (matching.length === 0) {
       logger?.log("review.skipped", {
         sessionId: accounting.stats.sessionId,
@@ -757,7 +766,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
   }
 
   async function prepare(
-    target: ReviewTarget,
+    target: ReviewLocation,
     ctx: ExtensionContext,
     version: number,
     session: number,
@@ -765,10 +774,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
     const { file, fullPath } = target;
     checkReset?.();
     try {
-      if (
-        (await realpath(fullPath)) !== fullPath ||
-        !(await stat(fullPath)).isFile()
-      ) {
+      if (!(await reviewableFile(fullPath))) {
         if (
           store.enabled &&
           session === generation &&
@@ -777,6 +783,16 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
           store.discardStale(file, "missing");
         }
         return;
+      }
+      const scope = await reviewScope(target);
+      let checkout: Checkout | undefined;
+      if (target.externalFolder !== undefined) {
+        if (session !== generation || version !== versions.get(file)) return;
+        checkout = checkoutOf(scope.setup, ctx, fullPath);
+        if (checkout === undefined) {
+          store.discardStale(file, "missing");
+          return;
+        }
       }
       const source = await readFile(fullPath, "utf8");
       if (
@@ -793,6 +809,8 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
       startReviews(
         {
           ...target,
+          ...scope,
+          checkout,
           revision,
           source,
           session,
@@ -815,12 +833,35 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
     }
   }
 
-  async function checkoutOf(
-    folder: string,
+  function reportMissing(
     ctx: ExtensionContext,
-  ): Promise<Checkout | undefined> {
-    const setup = await loadSetup(folder);
-    if (setup.kind === "default") return undefined;
+    directory: string,
+    file: string,
+  ): void {
+    if (missingConfigurations.has(directory)) return;
+    missingConfigurations.add(directory);
+    logger?.log("review.skipped", {
+      sessionId: accounting.stats.sessionId,
+      reasonCode: "missing_configuration",
+    });
+    ctx.ui.notify(
+      terminalLabel(
+        `Pair Programmer skipped ${posixRelative(root, file)}: no ${CONFIG_FILE} or repository mapping for ${posixRelative(root, directory)}.`,
+      ),
+      "warning",
+    );
+  }
+
+  function checkoutOf(
+    setup: SessionSetup,
+    ctx: ExtensionContext,
+    editedFile?: string,
+  ): Checkout | undefined {
+    if (setup.kind === "default") {
+      if (editedFile !== undefined)
+        reportMissing(ctx, setup.searchedUpTo, editedFile);
+      return undefined;
+    }
     if (setup.kind === "failed") {
       if (!reportedConfigErrors.has(setup.error)) {
         reportedConfigErrors.add(setup.error);
@@ -828,7 +869,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
           sessionId: accounting.stats.sessionId,
           reasonCode: "configuration_failed",
         });
-        ctx.ui.notify(setup.error, "warning");
+        ctx.ui.notify(terminalLabel(setup.error), "warning");
       }
       return undefined;
     }
@@ -836,7 +877,6 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
     if (checkout === undefined) {
       checkout = {
         root: setup.root,
-        reviewers: setup.reviewers,
         capture: new AbortController(),
       };
       checkouts.set(setup.root, checkout);
@@ -848,32 +888,32 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
     return folder === root || within(root, folder) !== undefined;
   }
 
-  async function ownTarget(
+  async function locate(
     requested: string,
-  ): Promise<ReviewTarget | undefined> {
+  ): Promise<ReviewLocation | undefined> {
+    if (within(requestedRoot, requested) === undefined) {
+      const folder = await realpath(path.dirname(requested));
+      if (!inSession(folder)) {
+        const fullPath = path.join(folder, path.basename(requested));
+        return {
+          file: posixRelative(root, fullPath),
+          fullPath,
+          externalFolder: folder,
+        };
+      }
+    }
     const fullPath = await realpath(requested);
     const file = within(root, fullPath);
     return file === undefined
       ? undefined
-      : { file, fullPath, checkout: undefined, checkoutFile: file };
+      : { file, fullPath, externalFolder: undefined };
   }
 
-  async function foreignTarget(
-    requested: string,
-    ctx: ExtensionContext,
-  ): Promise<ReviewTarget | undefined> {
-    const folder = await realpath(path.dirname(requested));
-    const fullPath = path.join(folder, path.basename(requested));
-    if (inSession(folder)) return await ownTarget(fullPath);
-    const checkout = await checkoutOf(folder, ctx);
-    return checkout === undefined
-      ? undefined
-      : {
-          file: posixRelative(root, fullPath),
-          fullPath,
-          checkout,
-          checkoutFile: posixRelative(checkout.root, fullPath),
-        };
+  async function reviewScope(target: ReviewLocation): Promise<ReviewScope> {
+    if (target.externalFolder === undefined)
+      return { setup: sessionSetup, checkoutFile: target.file };
+    const setup = await loadSetup(target.externalFolder, repositories);
+    return { setup, checkoutFile: posixRelative(setup.root, target.fullPath) };
   }
 
   async function captureCheckout(
@@ -892,7 +932,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
   ): Promise<undefined> {
     const folder = await existingFolder(requested);
     if (inSession(folder)) return undefined;
-    const checkout = await checkoutOf(folder, ctx);
+    const checkout = checkoutOf(await loadSetup(folder, repositories), ctx);
     if (checkout === undefined) return undefined;
     checkout.baseline ??= captureCheckout(checkout);
     await checkout.baseline;
@@ -922,6 +962,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
     }
     checkouts.clear();
     reportedConfigErrors.clear();
+    missingConfigurations.clear();
   }
 
   async function schedule(
@@ -932,12 +973,9 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
   ): Promise<void> {
     const requested = path.resolve(ctx.cwd, filePath);
     const lexical = within(requestedRoot, requested);
-    let target: ReviewTarget | undefined;
+    let target: ReviewLocation | undefined;
     try {
-      target =
-        lexical === undefined
-          ? await foreignTarget(requested, ctx)
-          : await ownTarget(requested);
+      target = await locate(requested);
     } catch {
       target = undefined;
     }
@@ -963,13 +1001,12 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
       }
     }
     clearTimeout(timers.get(file));
-    const prepared = target;
     timers.set(
       file,
       setTimeout(() => {
         timers.delete(file);
         preparing += 1;
-        void prepare(prepared, ctx, version, session).finally(() => {
+        void prepare(target, ctx, version, session).finally(() => {
           if (session === generation) preparing -= 1;
         });
       }, 120),
@@ -1028,7 +1065,13 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
     if (session !== generation) return;
     requestedRoot = setup.root;
     root = resolvedRoot;
-    reviewers = setup.reviewers;
+    sessionSetup = setup;
+    repositories.clear();
+    if (setup.kind === "configured" && setup.repositories !== undefined) {
+      for (const [directory, reviewers] of Object.entries(setup.repositories)) {
+        repositories.set(path.resolve(root, directory), reviewers);
+      }
+    }
     const manager = ctx.sessionManager as Partial<
       ExtensionContext["sessionManager"]
     >;
@@ -1459,12 +1502,62 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
     },
   });
 
+  async function directoryCoverage(directory: string): Promise<string[]> {
+    const label = posixRelative(root, directory);
+    return repositories.has(directory) && !(await isRepositoryRoot(directory))
+      ? [`${label}: not a canonical Git root`]
+      : coverageLines(label, await loadSetup(directory, repositories));
+  }
+
+  async function fileCoverage(requested: string): Promise<string[]> {
+    let target: ReviewLocation | undefined;
+    try {
+      target = await locate(requested);
+      if (target === undefined || !(await reviewableFile(target.fullPath)))
+        return ["Not a regular file in the review scope."];
+    } catch {
+      return ["File not found or inaccessible."];
+    }
+    const { setup, checkoutFile } = await reviewScope(target);
+    return coverageLines(
+      target.externalFolder === undefined
+        ? "."
+        : posixRelative(root, setup.root),
+      setup,
+      checkoutFile,
+    );
+  }
+
+  pi.registerCommand("pair-coverage", {
+    description:
+      "Show reviewers for the workspace or one file: /pair-coverage [file]",
+    handler: async (args, ctx) => {
+      const file = args.trim();
+      const lines = [
+        `Pair Programmer coverage - ${store.enabled ? "on" : "off"}`,
+      ];
+      if (file === "") {
+        lines.push(...coverageLines(".", sessionSetup));
+        const directories = new Set([
+          ...repositories.keys(),
+          ...checkouts.keys(),
+          ...missingConfigurations,
+        ]);
+        for (const directory of directories)
+          lines.push("", ...(await directoryCoverage(directory)));
+      } else {
+        lines.push(...(await fileCoverage(path.resolve(ctx.cwd, file))));
+      }
+      await reportView.open(ctx, lines);
+    },
+  });
+
   pi.registerCommand("pair-stats", {
     description:
       "Show on-demand Pair Programmer activity, findings and extension usage",
     handler: (_args, ctx) => {
       checkReset?.();
-      return statsView.open(
+      return reportView.open(
         ctx,
         statsLines(accounting.stats.snapshot(), store),
       );

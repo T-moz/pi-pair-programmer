@@ -1,6 +1,8 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { afterEach, expect, it } from "vitest";
 import {
   CONFIG_FILE,
@@ -101,6 +103,44 @@ it("stops at the git root and ignores configs above it", async () => {
   });
 });
 
+it("only maps the exact Git root, including worktrees, after searching for local rules", async () => {
+  const parent = await realpath(await temporaryDirectory());
+  const repository = path.join(parent, "app");
+  const src = path.join(repository, "src");
+  const nested = path.join(src, "nested");
+  await mkdir(nested, { recursive: true });
+  await writeFile(path.join(nested, ".git"), "");
+  await promisify(execFile)("git", [
+    "init",
+    "--quiet",
+    "--separate-git-dir",
+    path.join(parent, "metadata"),
+    repository,
+  ]);
+  const repositories = new Map([
+    [parent, DEFAULT_REVIEWERS],
+    [repository, DEFAULT_REVIEWERS],
+  ]);
+  expect((await loadReviewers(parent, repositories)).kind).toBe("default");
+  expect((await loadReviewers(nested, repositories)).kind).toBe("default");
+  repositories.set(nested, DEFAULT_REVIEWERS);
+  expect((await loadReviewers(nested, repositories)).kind).toBe("default");
+  expect(await loadReviewers(src, repositories)).toEqual({
+    kind: "mapped",
+    root: repository,
+    reviewers: DEFAULT_REVIEWERS,
+  });
+  const local = path.join(src, CONFIG_FILE);
+  await writeFile(local, JSON.stringify({ reviewers: [] }));
+  expect(await loadReviewers(src, repositories)).toEqual({
+    kind: "configured",
+    root: src,
+    reviewers: [],
+  });
+  await writeFile(local, "{");
+  await expect(loadReviewers(src, repositories)).rejects.toThrow(local);
+});
+
 it("only reads the working directory outside a git repository", async () => {
   const parent = await temporaryDirectory();
   const child = path.join(parent, "child");
@@ -155,6 +195,14 @@ it.each([
   ["{}", "reviewers"],
   ['{"reviewers":{}}', "reviewers"],
   ['{"reviewers":[],"retry":1}', "retry"],
+  ['{"reviewers":[],"repositories":{"/app":[]}}', "repositories"],
+  ['{"reviewers":[],"repositories":{"../app/":[]}}', "repositories"],
+  ['{"reviewers":[],"repositories":{"../*":[]}}', "repositories"],
+  ['{"reviewers":[],"repositories":{"../app/../other":[]}}', "repositories"],
+  [
+    '{"reviewers":[],"repositories":{"../app":[{}]}}',
+    "repositories.../app[0].model",
+  ],
   ['{"reviewers":[null]}', "reviewers[0]"],
   [
     '{"reviewers":[{"model":"current","prompt":"review","include":["*.ts"],"exclude":[],"timeout":1}]}',

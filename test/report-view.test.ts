@@ -2,7 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 import { PairStats } from "../src/pair-stats.js";
 import { ReviewStore } from "../src/review-store.js";
-import { StatsView, statsLines } from "../src/stats-view.js";
+import { ReportView, statsLines } from "../src/report-view.js";
 
 type Factory = Parameters<ExtensionContext["ui"]["custom"]>[0];
 interface ViewComponent {
@@ -151,7 +151,7 @@ describe("statistics presentation", () => {
   });
 });
 
-describe("StatsView", () => {
+describe("ReportView", () => {
   it.each([
     "q",
     "\u{1B}",
@@ -162,7 +162,7 @@ describe("StatsView", () => {
     "\u{1B}[99;5u",
   ])("closes explicitly on %j without retaining resources", async (key) => {
     const host = ui();
-    const view = new StatsView();
+    const view = new ReportView();
     const opened = view.open(host.ctx, ["Review counts", "extension usage"]);
     await host.mounted;
     const component = host.component();
@@ -182,7 +182,7 @@ describe("StatsView", () => {
 
   it("scrolls within snapshot bounds and closes on session disposal", async () => {
     const host = ui();
-    const view = new StatsView();
+    const view = new ReportView();
     const lines = Array.from(
       { length: 12 },
       (_, index) => `Row ${String(index)}`,
@@ -210,7 +210,7 @@ describe("StatsView", () => {
   it("replaces the prior view without an older completion clearing the current close handler", async () => {
     const first = ui();
     const second = ui();
-    const view = new StatsView();
+    const view = new ReportView();
     const previous = view.open(first.ctx, ["old"]);
     await first.mounted;
     const current = view.open(second.ctx, ["current"]);
@@ -223,7 +223,7 @@ describe("StatsView", () => {
 
   it("rejects headless commands and warns other non-terminal UIs instead of mounting a terminal view", async () => {
     const host = ui();
-    const view = new StatsView();
+    const view = new ReportView();
     host.ctx.hasUI = false;
     await expect(view.open(host.ctx, [])).rejects.toThrow(
       "interactive terminal",
@@ -239,7 +239,7 @@ describe("StatsView", () => {
 
   it("shows the statistics as one RPC notification for clients such as T3 Code", async () => {
     const host = ui();
-    const view = new StatsView();
+    const view = new ReportView();
     host.ctx.mode = "rpc";
     await view.open(host.ctx, ["Pair Programmer statistics - on", "Row 1"]);
     expect(host.notify).toHaveBeenCalledExactlyOnceWith(
@@ -250,7 +250,7 @@ describe("StatsView", () => {
   });
 
   it("detects unsupported OMP custom views without confusing hasUI with terminal support", async () => {
-    const view = new StatsView();
+    const view = new ReportView();
     const ctx = {
       hasUI: true,
       ui: { custom: () => Promise.resolve() },
