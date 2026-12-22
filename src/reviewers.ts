@@ -17,15 +17,19 @@ export interface ReviewerConfig {
   tools?: readonly ReviewerTool[] | undefined;
 }
 
+export interface SharedReviewers {
+  roots: ReadonlySet<string>;
+  reviewers: readonly ReviewerConfig[];
+}
+
 export type ReviewerSetup =
   | {
       kind: "configured";
       root: string;
       reviewers: readonly ReviewerConfig[];
-      repositories?:
-        Readonly<Record<string, readonly ReviewerConfig[]>> | undefined;
+      additionalRoots?: readonly string[] | undefined;
     }
-  | { kind: "mapped"; root: string; reviewers: readonly ReviewerConfig[] }
+  | { kind: "shared"; root: string; reviewers: readonly ReviewerConfig[] }
   | {
       kind: "default";
       root: string;
@@ -114,7 +118,7 @@ const ReviewerSchema = z.strictObject({
     })
     .optional(),
 });
-const RepositoryPath = z
+const AdditionalRoot = z
   .string()
   .refine(
     (value) =>
@@ -129,7 +133,7 @@ const RepositoryPath = z
   );
 const ConfigSchema = z.strictObject({
   reviewers: z.array(ReviewerSchema),
-  repositories: z.record(RepositoryPath, z.array(ReviewerSchema)).optional(),
+  additionalRoots: z.array(AdditionalRoot).optional(),
 });
 const MissingConfigErrorSchema = z.object({ code: z.literal("ENOENT") });
 
@@ -206,7 +210,7 @@ function parseConfig(
 
 export async function loadReviewers(
   cwd: string,
-  repositories?: ReadonlyMap<string, readonly ReviewerConfig[]>,
+  shared?: SharedReviewers,
 ): Promise<ReviewerSetup> {
   const start = path.resolve(cwd);
   const repository = await gitRoot(start);
@@ -222,10 +226,17 @@ export async function loadReviewers(
       };
     }
     if (directory === top) {
-      const mapped =
-        repository === undefined ? undefined : repositories?.get(repository);
-      if (mapped !== undefined && (await isRepositoryRoot(top)))
-        return { kind: "mapped", root: top, reviewers: mapped };
+      if (
+        repository !== undefined &&
+        shared !== undefined &&
+        shared.roots.has(repository) &&
+        (await isRepositoryRoot(repository))
+      )
+        return {
+          kind: "shared",
+          root: repository,
+          reviewers: shared.reviewers,
+        };
       return {
         kind: "default",
         root: start,

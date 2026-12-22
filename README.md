@@ -123,31 +123,29 @@ Use `current` or a `provider/model` identifier. File patterns are relative to th
 
 ### Review several repositories from one session
 
-For a `write` or `edit` outside the session's project, Pi Pair Programmer looks for the nearest `pair-programmer.reviewers.json` from the file's folder up to its Git root. **Local rules win**: even an empty reviewer list, an excluded file, or an invalid configuration never falls back to another set of reviewers.
-
-To cover a checkout without a local configuration, add `repositories` to the configuration where you start Pi or OMP. For example, to review TypeScript in a sibling `app` repository but nothing in the home project:
+To reuse your existing reviewers in other checkouts, add `additionalRoots` alongside `reviewers` in the session's `pair-programmer.reviewers.json`:
 
 ```json
 {
-  "reviewers": [],
-  "repositories": {
-    "../app": [
-      {
-        "model": "current",
-        "prompt": "Check for regressions in the app.",
-        "include": ["src/**/*.ts"],
-        "exclude": ["**/*.test.ts"]
-      }
-    ]
-  }
+  "additionalRoots": ["../app", "../backend"],
+  "reviewers": [
+    {
+      "model": "current",
+      "prompt": "Check for regressions.",
+      "include": ["src/**/*.ts", "api/**/*.py"],
+      "exclude": ["**/*.test.ts", "**/test_*.py"]
+    }
+  ]
 }
 ```
 
-Each key is a literal, normalized path starting with `../`, relative to the configuration folder. Use the actual Git root, not a symlink or a glob. Patterns inside the list are relative to that root. Nested repositories and other worktrees need their own entries. Only the session configuration supplies mappings; they do not chain. Reload after changing it.
+The same patterns apply independently in the session project and each listed Git root. For example, `src/**/*.ts` matches both `src/main.ts` and `../app/src/main.ts`. Keep `../` out of the globs. List each checkout by its actual Git root, relative to the configuration folder, using a normalized path starting with `../`. Symlinks and wildcards do not extend coverage. Reload after changing the session configuration.
 
-Without a local configuration or a mapping, external edits stay unreviewed. The first successful edit warns once per checkout (per folder outside Git). The default reviewer never applies there. Pi Pair Programmer records the checkout's state before the first `write` or `edit` and reports findings with paths such as `../app/src/main.ts`. The end-of-turn scan for shell changes still covers only the session project.
+**Local rules win.** For an external `write` or `edit`, the nearest configuration from the file's folder up to its Git root replaces the shared reviewers. An empty list, an exclusion, or an invalid local configuration never falls back to the session's reviewers. Only the session configuration can add roots.
 
-Use `/pair-coverage` to see the session rules, mapped repositories and external checkouts encountered so far. Use `/pair-coverage ../app/src/main.ts` to check a file from your working directory, including nested overrides and exclusions. Neither command starts reviews. RPC clients receive the report as a notification.
+Without a local configuration or an entry in `additionalRoots`, external edits stay unreviewed. The first successful edit warns once per checkout (per folder outside Git). The default reviewer never applies there. The end-of-turn scan for shell changes still covers only the session project.
+
+Use `/pair-coverage` to see which checkouts share the session's reviewers and which have their own. Use `/pair-coverage ../app/src/main.ts` to check an existing file without starting a review. RPC clients receive the report as a notification.
 
 ### Reviewer tools
 

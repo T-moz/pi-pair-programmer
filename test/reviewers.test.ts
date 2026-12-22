@@ -103,7 +103,7 @@ it("stops at the git root and ignores configs above it", async () => {
   });
 });
 
-it("only maps the exact Git root, including worktrees, after searching for local rules", async () => {
+it("only shares reviewers with exact Git roots, including worktrees, after searching for local rules", async () => {
   const parent = await realpath(await temporaryDirectory());
   const repository = path.join(parent, "app");
   const src = path.join(repository, "src");
@@ -117,28 +117,35 @@ it("only maps the exact Git root, including worktrees, after searching for local
     path.join(parent, "metadata"),
     repository,
   ]);
-  const repositories = new Map([
-    [parent, DEFAULT_REVIEWERS],
-    [repository, DEFAULT_REVIEWERS],
-  ]);
-  expect((await loadReviewers(parent, repositories)).kind).toBe("default");
-  expect((await loadReviewers(nested, repositories)).kind).toBe("default");
-  repositories.set(nested, DEFAULT_REVIEWERS);
-  expect((await loadReviewers(nested, repositories)).kind).toBe("default");
-  expect(await loadReviewers(src, repositories)).toEqual({
-    kind: "mapped",
+  const shared = {
+    roots: new Set([parent, repository]),
+    reviewers: [
+      {
+        model: "current",
+        prompt: "Check the app",
+        include: ["src/**/*.ts"],
+        exclude: [],
+      },
+    ],
+  };
+  expect((await loadReviewers(parent, shared)).kind).toBe("default");
+  expect((await loadReviewers(nested, shared)).kind).toBe("default");
+  shared.roots.add(nested);
+  expect((await loadReviewers(nested, shared)).kind).toBe("default");
+  expect(await loadReviewers(src, shared)).toEqual({
+    kind: "shared",
     root: repository,
-    reviewers: DEFAULT_REVIEWERS,
+    reviewers: shared.reviewers,
   });
   const local = path.join(src, CONFIG_FILE);
   await writeFile(local, JSON.stringify({ reviewers: [] }));
-  expect(await loadReviewers(src, repositories)).toEqual({
+  expect(await loadReviewers(src, shared)).toEqual({
     kind: "configured",
     root: src,
     reviewers: [],
   });
   await writeFile(local, "{");
-  await expect(loadReviewers(src, repositories)).rejects.toThrow(local);
+  await expect(loadReviewers(src, shared)).rejects.toThrow(local);
 });
 
 it("only reads the working directory outside a git repository", async () => {
@@ -195,14 +202,15 @@ it.each([
   ["{}", "reviewers"],
   ['{"reviewers":{}}', "reviewers"],
   ['{"reviewers":[],"retry":1}', "retry"],
-  ['{"reviewers":[],"repositories":{"/app":[]}}', "repositories"],
-  ['{"reviewers":[],"repositories":{"../app/":[]}}', "repositories"],
-  ['{"reviewers":[],"repositories":{"../*":[]}}', "repositories"],
-  ['{"reviewers":[],"repositories":{"../app/../other":[]}}', "repositories"],
+  ['{"reviewers":[],"additionalRoots":{"../app":[]}}', "additionalRoots"],
+  ['{"reviewers":[],"additionalRoots":["/app"]}', "additionalRoots[0]"],
+  ['{"reviewers":[],"additionalRoots":["../app/"]}', "additionalRoots[0]"],
+  ['{"reviewers":[],"additionalRoots":["../*"]}', "additionalRoots[0]"],
   [
-    '{"reviewers":[],"repositories":{"../app":[{}]}}',
-    "repositories.../app[0].model",
+    '{"reviewers":[],"additionalRoots":["../app/../other"]}',
+    "additionalRoots[0]",
   ],
+  ['{"reviewers":[],"additionalRoots":["../app",42]}', "additionalRoots[1]"],
   ['{"reviewers":[null]}', "reviewers[0]"],
   [
     '{"reviewers":[{"model":"current","prompt":"review","include":["*.ts"],"exclude":[],"timeout":1}]}',

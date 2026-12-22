@@ -4710,7 +4710,7 @@ async function editOutside(
   });
 }
 
-async function mappedWorkspace(other: string): ReturnType<typeof setup> {
+async function sharedWorkspace(...others: string[]): ReturnType<typeof setup> {
   return setup("pi", false, false, async (cwd, ctx) => {
     const src = path.join(cwd, "src");
     await fsPromises.mkdir(src);
@@ -4719,28 +4719,69 @@ async function mappedWorkspace(other: string): ReturnType<typeof setup> {
     await fsPromises.writeFile(
       path.join(cwd, reviewerModule.CONFIG_FILE),
       JSON.stringify({
-        reviewers: [],
-        repositories: {
-          [await sessionPath(cwd, other)]: [
-            {
-              model: "current",
-              prompt: "Check the workspace app",
-              include: ["app/src/**/*.ts"],
-              exclude: ["**/*.test.ts"],
-            },
-          ],
-          "../missing-checkout": [],
-        },
+        additionalRoots: [
+          ...(await Promise.all(
+            others.map((other) => sessionPath(cwd, other)),
+          )),
+          "../missing-checkout",
+        ],
+        reviewers: [
+          {
+            model: "current",
+            prompt: "Check the workspace app",
+            include: ["app/src/**/*.ts"],
+            exclude: ["**/*.test.ts"],
+          },
+        ],
       }),
     );
   });
 }
 
-it("uses mapped globs and the other repository's baseline until a local config takes precedence", async () => {
+it("applies one reviewer list independently in the session and each additional root", async () => {
+  const others = await Promise.all([
+    otherCheckout(otherReviewers),
+    otherCheckout(otherReviewers),
+  ]);
+  await Promise.all(
+    others.map((folder) =>
+      fsPromises.rm(path.join(folder, reviewerModule.CONFIG_FILE)),
+    ),
+  );
+  const environment = await sharedWorkspace(...others);
+  const files = [environment.cwd, ...others].map((folder) =>
+    path.join(folder, "app", "src", "feature.ts"),
+  );
+  vi.mocked(reviewFile).mockResolvedValue([]);
+  await Promise.all(
+    files.map((file) =>
+      editOutside(environment, file, "export const feature = 2;\n"),
+    ),
+  );
+  const expected = await Promise.all(
+    files.map((file) => sessionPath(environment.cwd, file)),
+  );
+  await advanceReviews(() => {
+    const reviews = vi.mocked(reviewFile).mock.calls.map(([request]) => ({
+      file: request.file,
+      prompt: request.prompt,
+    }));
+    expect(reviews).toHaveLength(3);
+    expect(reviews).toEqual(
+      expect.arrayContaining(
+        expected.map((file) => ({ file, prompt: "Check the workspace app" })),
+      ),
+    );
+  });
+  expect(environment.notify).not.toHaveBeenCalled();
+  await environment.emit("session_shutdown");
+});
+
+it("uses shared globs and the other repository's baseline until a local config takes precedence", async () => {
   const other = await otherCheckout(otherReviewers);
   const config = path.join(other, reviewerModule.CONFIG_FILE);
   await fsPromises.rm(config);
-  const environment = await mappedWorkspace(other);
+  const environment = await sharedWorkspace(other);
   const file = path.join(other, "app", "src", "feature.ts");
   vi.mocked(reviewFile).mockResolvedValue([]);
   await editOutside(
@@ -4779,11 +4820,11 @@ it("uses mapped globs and the other repository's baseline until a local config t
   await environment.emit("session_shutdown");
 });
 
-it("does not send a queued edit to mapped reviewers after a local config appears", async () => {
+it("does not send a queued edit to shared reviewers after a local config appears", async () => {
   const other = await otherCheckout(otherReviewers);
   const config = path.join(other, reviewerModule.CONFIG_FILE);
   await fsPromises.rm(config);
-  const environment = await mappedWorkspace(other);
+  const environment = await sharedWorkspace(other);
   const file = path.join(other, "app", "src", "feature.ts");
   await editOutside(environment, file, "export const feature = 2;\n");
   await fsPromises.writeFile(config, "{");
@@ -4828,7 +4869,7 @@ it("reports workspace, file, and local override coverage without starting review
   const other = await otherCheckout(otherReviewers);
   const config = path.join(other, reviewerModule.CONFIG_FILE);
   await fsPromises.rm(config);
-  const environment = await mappedWorkspace(other);
+  const environment = await sharedWorkspace(other);
   Object.assign(environment.ctx, { mode: "rpc" });
   const label = await sessionPath(environment.cwd, other);
   const file = path.join(other, "app", "src", "feature.ts");
@@ -4839,15 +4880,19 @@ it("reports workspace, file, and local override coverage without starting review
     return z.string().parse(environment.notify.mock.calls[0]?.[0]);
   };
   const overview = await report();
-  expect(overview).toContain(". (local): 0 reviewer");
-  expect(overview).toContain(`${label} (mapped): 1 reviewer`);
-  expect(overview).toContain("#1 current: Check the workspace app");
+  expect(overview).toContain(". (local): 1 reviewer");
+  expect(overview).toContain(
+    `${label} (shared): 1 reviewer from the session configuration`,
+  );
+  expect(overview.match(/#1 current: Check the workspace app/gu)).toHaveLength(
+    1,
+  );
   expect(overview).toContain("app/src/**/*.ts except **/*.test.ts");
   expect(overview).toContain("../missing-checkout: not a canonical Git root");
   expect(await report(file)).toContain("Check the workspace app");
   const excluded = path.join(other, "app", "src", "a.test.ts");
   await fsPromises.writeFile(excluded, "");
-  expect(await report(excluded)).toContain(`${label} (mapped): 0 reviewer`);
+  expect(await report(excluded)).toContain(`${label} (shared): 0 reviewers`);
   await fsPromises.writeFile(config, otherReviewers);
   expect(await report()).toContain(`${label} (local): 1 reviewer`);
   expect(await report(file)).toContain("#1 current: Review the other checkout");
@@ -4889,7 +4934,7 @@ it("warns once per unconfigured external Git root only after a successful edit",
   await vi.waitFor(() => {
     expect(environment.notify).toHaveBeenCalledExactlyOnceWith(
       expect.stringContaining(
-        "line??[31mfeature.ts: no pair-programmer.reviewers.json or repository mapping",
+        "line??[31mfeature.ts: no local pair-programmer.reviewers.json",
       ),
       "warning",
     );

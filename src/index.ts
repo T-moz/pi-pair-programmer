@@ -47,6 +47,7 @@ import {
   reviewerKey,
   type ReviewerConfig,
   type SessionSetup,
+  type SharedReviewers,
 } from "./reviewers.js";
 
 const MAX_DELIVERY = 4;
@@ -214,10 +215,10 @@ function acceptedNotice(finding: Finding, reason: string): string {
 
 async function loadSetup(
   cwd: string,
-  repositories?: ReadonlyMap<string, readonly ReviewerConfig[]>,
+  shared?: SharedReviewers,
 ): Promise<SessionSetup> {
   try {
-    return await loadReviewers(cwd, repositories);
+    return await loadReviewers(cwd, shared);
   } catch (error) {
     return {
       kind: "failed",
@@ -259,7 +260,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
   let store = new ReviewStore(appendReviewEntry);
   let admission = new FindingAdmission(store);
   let sessionSetup: SessionSetup;
-  const repositories = new Map<string, readonly ReviewerConfig[]>();
+  let shared: SharedReviewers;
   let requestedRoot = process.cwd();
   let root = process.cwd();
   let workspace: WorkspaceChanges | undefined;
@@ -846,7 +847,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
     });
     ctx.ui.notify(
       terminalLabel(
-        `Pair Programmer skipped ${posixRelative(root, file)}: no ${CONFIG_FILE} or repository mapping for ${posixRelative(root, directory)}.`,
+        `Pair Programmer skipped ${posixRelative(root, file)}: no local ${CONFIG_FILE} and ${posixRelative(root, directory)} is not covered by additionalRoots.`,
       ),
       "warning",
     );
@@ -912,7 +913,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
   async function reviewScope(target: ReviewLocation): Promise<ReviewScope> {
     if (target.externalFolder === undefined)
       return { setup: sessionSetup, checkoutFile: target.file };
-    const setup = await loadSetup(target.externalFolder, repositories);
+    const setup = await loadSetup(target.externalFolder, shared);
     return { setup, checkoutFile: posixRelative(setup.root, target.fullPath) };
   }
 
@@ -932,7 +933,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
   ): Promise<undefined> {
     const folder = await existingFolder(requested);
     if (inSession(folder)) return undefined;
-    const checkout = checkoutOf(await loadSetup(folder, repositories), ctx);
+    const checkout = checkoutOf(await loadSetup(folder, shared), ctx);
     if (checkout === undefined) return undefined;
     checkout.baseline ??= captureCheckout(checkout);
     await checkout.baseline;
@@ -1066,12 +1067,14 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
     requestedRoot = setup.root;
     root = resolvedRoot;
     sessionSetup = setup;
-    repositories.clear();
-    if (setup.kind === "configured" && setup.repositories !== undefined) {
-      for (const [directory, reviewers] of Object.entries(setup.repositories)) {
-        repositories.set(path.resolve(root, directory), reviewers);
-      }
-    }
+    const additionalRoots =
+      setup.kind === "configured" ? setup.additionalRoots : undefined;
+    shared = {
+      roots: new Set(
+        additionalRoots?.map((directory) => path.resolve(root, directory)),
+      ),
+      reviewers: setup.reviewers,
+    };
     const manager = ctx.sessionManager as Partial<
       ExtensionContext["sessionManager"]
     >;
@@ -1504,9 +1507,9 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
 
   async function directoryCoverage(directory: string): Promise<string[]> {
     const label = posixRelative(root, directory);
-    return repositories.has(directory) && !(await isRepositoryRoot(directory))
-      ? [`${label}: not a canonical Git root`]
-      : coverageLines(label, await loadSetup(directory, repositories));
+    return shared.roots.has(directory) && !(await isRepositoryRoot(directory))
+      ? [`${terminalLabel(label)}: not a canonical Git root`]
+      : coverageLines(label, await loadSetup(directory, shared));
   }
 
   async function fileCoverage(requested: string): Promise<string[]> {
@@ -1539,7 +1542,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
       if (file === "") {
         lines.push(...coverageLines(".", sessionSetup));
         const directories = new Set([
-          ...repositories.keys(),
+          ...shared.roots,
           ...checkouts.keys(),
           ...missingConfigurations,
         ]);

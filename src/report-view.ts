@@ -98,9 +98,11 @@ export function coverageLines(
     file === undefined
       ? setup.reviewers
       : matchingReviewers(file, setup.reviewers);
-  const lines = [
-    `${label} (${source}): ${String(reviewers.length)} reviewer(s)`,
-  ];
+  const count = `${String(reviewers.length)} reviewer${reviewers.length === 1 ? "" : "s"}`;
+  const heading = `${label} (${source}): ${count}`;
+  if (setup.kind === "shared" && file === undefined)
+    return [`${heading} from the session configuration`];
+  const lines = [heading];
   for (const reviewer of reviewers) {
     const except =
       reviewer.exclude.length === 0
