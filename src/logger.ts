@@ -140,6 +140,7 @@ const reasonCodes = {
   passive: true,
   baseline_unavailable: true,
   configuration_failed: true,
+  missing_configuration: true,
   ui_unavailable: true,
   entry_invalid: true,
   line_out_of_range: true,

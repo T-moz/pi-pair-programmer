@@ -1,6 +1,8 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { afterEach, expect, it } from "vitest";
 import {
   CONFIG_FILE,
@@ -101,6 +103,51 @@ it("stops at the git root and ignores configs above it", async () => {
   });
 });
 
+it("only shares reviewers with exact Git roots, including worktrees, after searching for local rules", async () => {
+  const parent = await realpath(await temporaryDirectory());
+  const repository = path.join(parent, "app");
+  const src = path.join(repository, "src");
+  const nested = path.join(src, "nested");
+  await mkdir(nested, { recursive: true });
+  await writeFile(path.join(nested, ".git"), "");
+  await promisify(execFile)("git", [
+    "init",
+    "--quiet",
+    "--separate-git-dir",
+    path.join(parent, "metadata"),
+    repository,
+  ]);
+  const shared = {
+    roots: new Set([parent, repository]),
+    reviewers: [
+      {
+        model: "current",
+        prompt: "Check the app",
+        include: ["src/**/*.ts"],
+        exclude: [],
+      },
+    ],
+  };
+  expect((await loadReviewers(parent, shared)).kind).toBe("default");
+  expect((await loadReviewers(nested, shared)).kind).toBe("default");
+  shared.roots.add(nested);
+  expect((await loadReviewers(nested, shared)).kind).toBe("default");
+  expect(await loadReviewers(src, shared)).toEqual({
+    kind: "shared",
+    root: repository,
+    reviewers: shared.reviewers,
+  });
+  const local = path.join(src, CONFIG_FILE);
+  await writeFile(local, JSON.stringify({ reviewers: [] }));
+  expect(await loadReviewers(src, shared)).toEqual({
+    kind: "configured",
+    root: src,
+    reviewers: [],
+  });
+  await writeFile(local, "{");
+  await expect(loadReviewers(src, shared)).rejects.toThrow(local);
+});
+
 it("only reads the working directory outside a git repository", async () => {
   const parent = await temporaryDirectory();
   const child = path.join(parent, "child");
@@ -155,6 +202,15 @@ it.each([
   ["{}", "reviewers"],
   ['{"reviewers":{}}', "reviewers"],
   ['{"reviewers":[],"retry":1}', "retry"],
+  ['{"reviewers":[],"additionalRoots":{"../app":[]}}', "additionalRoots"],
+  ['{"reviewers":[],"additionalRoots":["/app"]}', "additionalRoots[0]"],
+  ['{"reviewers":[],"additionalRoots":["../app/"]}', "additionalRoots[0]"],
+  ['{"reviewers":[],"additionalRoots":["../*"]}', "additionalRoots[0]"],
+  [
+    '{"reviewers":[],"additionalRoots":["../app/../other"]}',
+    "additionalRoots[0]",
+  ],
+  ['{"reviewers":[],"additionalRoots":["../app",42]}', "additionalRoots[1]"],
   ['{"reviewers":[null]}', "reviewers[0]"],
   [
     '{"reviewers":[{"model":"current","prompt":"review","include":["*.ts"],"exclude":[],"timeout":1}]}',

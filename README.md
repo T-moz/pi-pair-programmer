@@ -89,11 +89,12 @@ Pi subagents started with [pi-subagents](https://github.com/nicobailon/pi-subage
 > [!IMPORTANT]
 > A session whose tool allowlist leaves out `pair_programmer_decide` turns reviews off with a warning. Built-in pi-subagents agents such as `worker` have an allowlist, so add the tool through `subagents.agentOverrides.<agent>.tools`. Otherwise the parent session reviews the subagent's changes at the end of its turn.
 
-| Command            | Action                                                                                              |
-| ------------------ | --------------------------------------------------------------------------------------------------- |
-| `/pair-programmer` | Toggle reviews.                                                                                     |
-| `/pair-clear`      | Cancel reviews and clear all findings.                                                              |
-| `/pair-stats`      | View review activity, findings, tokens, and estimated costs on demand; missing usage stays unknown. |
+| Command                 | Action                                                                                              |
+| ----------------------- | --------------------------------------------------------------------------------------------------- |
+| `/pair-programmer`      | Toggle reviews.                                                                                     |
+| `/pair-clear`           | Cancel reviews and clear all findings.                                                              |
+| `/pair-stats`           | View review activity, findings, tokens, and estimated costs on demand; missing usage stays unknown. |
+| `/pair-coverage [file]` | List workspace reviewers or check which rules match an existing file.                               |
 
 In RPC clients such as [T3 Code](https://github.com/pingdotgg/t3code), which hide extension messages, Pi Pair Programmer reports through notifications and status instead: accepted findings appear as notifications, the status shows running reviews and findings left to decide, decision results name the finding and its location, and `/pair-stats` prints as a notification.
 
@@ -120,7 +121,33 @@ The default reviewer uses your current model and asks: _â€œDoes it add entropy?â
 
 Use `current` or a `provider/model` identifier. File patterns are relative to the folder that holds the configuration; exclusions take precedence. Add entries for more reviewers.
 
-A `write` or `edit` outside your working directory, such as in another git worktree, is reviewed with the `pair-programmer.reviewers.json` found from that file's folder up to its git root, and its patterns match from that configuration's folder. The default reviewer never applies there: without a configuration, such files stay unreviewed. Pi Pair Programmer records that folder's state before the first `write` or `edit` into it, so reviewers see only the changes made since. Findings name such files by their path from your working directory, such as `../app.feature/src/main.ts`.
+### Review several repositories from one session
+
+To reuse your existing reviewers in other checkouts, add `additionalRoots` alongside `reviewers` in the session's `pair-programmer.reviewers.json`:
+
+```json
+{
+  "additionalRoots": ["../app", "../backend"],
+  "reviewers": [
+    {
+      "model": "current",
+      "prompt": "Check for regressions.",
+      "include": ["src/**/*.ts", "api/**/*.py"],
+      "exclude": ["**/*.test.ts", "**/test_*.py"]
+    }
+  ]
+}
+```
+
+The same patterns apply independently in the session project and each listed Git root. For example, `src/**/*.ts` matches both `src/main.ts` and `../app/src/main.ts`. Keep `../` out of the globs. List each checkout by its actual Git root, relative to the configuration folder, using a normalized path starting with `../`. Symlinks and wildcards do not extend coverage. Reload after changing the session configuration.
+
+**Local rules win.** For an external `write` or `edit`, the nearest configuration from the file's folder up to its Git root replaces the shared reviewers. An empty list, an exclusion, or an invalid local configuration never falls back to the session's reviewers. Only the session configuration can add roots.
+
+Without a local configuration or an entry in `additionalRoots`, external edits stay unreviewed. The first successful edit warns once per checkout (per folder outside Git). The default reviewer never applies there. The end-of-turn scan for shell changes still covers only the session project.
+
+Use `/pair-coverage` to see which checkouts share the session's reviewers and which have their own. Use `/pair-coverage ../app/src/main.ts` to check an existing file without starting a review. RPC clients receive the report as a notification.
+
+### Reviewer tools
 
 Reviewers have no tools by default. To let a reviewer look things up, such as current library APIs, add an optional `tools` list. For now, the only supported tool is `web_search`:
 

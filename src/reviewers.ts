@@ -3,6 +3,7 @@ import { access, readFile } from "node:fs/promises";
 import path from "node:path";
 import { minimatch } from "minimatch";
 import { z } from "zod";
+import { gitToplevel } from "./change-evidence.js";
 
 /** Tools a reviewer may be granted. Each one must be read-only. */
 export const REVIEWER_TOOLS = ["web_search"] as const;
@@ -16,12 +17,32 @@ export interface ReviewerConfig {
   tools?: readonly ReviewerTool[] | undefined;
 }
 
+export interface SharedReviewers {
+  roots: ReadonlySet<string>;
+  reviewers: readonly ReviewerConfig[];
+}
+
 export type ReviewerSetup =
-  | { kind: "configured"; root: string; reviewers: readonly ReviewerConfig[] }
+  | {
+      kind: "configured";
+      root: string;
+      reviewers: readonly ReviewerConfig[];
+      additionalRoots?: readonly string[] | undefined;
+    }
+  | { kind: "shared"; root: string; reviewers: readonly ReviewerConfig[] }
   | {
       kind: "default";
       root: string;
       searchedUpTo: string;
+      reviewers: readonly ReviewerConfig[];
+    };
+
+export type SessionSetup =
+  | ReviewerSetup
+  | {
+      kind: "failed";
+      root: string;
+      error: string;
       reviewers: readonly ReviewerConfig[];
     };
 
@@ -97,13 +118,37 @@ const ReviewerSchema = z.strictObject({
     })
     .optional(),
 });
-const ConfigSchema = z.strictObject({ reviewers: z.array(ReviewerSchema) });
+const AdditionalRoot = z
+  .string()
+  .refine(
+    (value) =>
+      value.startsWith("../") &&
+      !value.endsWith("/") &&
+      !/[\\*?\p{Cc}]/u.test(value) &&
+      path.posix.normalize(value) === value,
+    {
+      message:
+        "must be a normalized relative path to an external Git root, e.g. ../app",
+    },
+  );
+const ConfigSchema = z.strictObject({
+  reviewers: z.array(ReviewerSchema),
+  additionalRoots: z.array(AdditionalRoot).optional(),
+});
 const MissingConfigErrorSchema = z.object({ code: z.literal("ENOENT") });
 
 async function exists(file: string): Promise<boolean> {
   try {
     await access(file);
     return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function isRepositoryRoot(directory: string): Promise<boolean> {
+  try {
+    return (await gitToplevel(directory)) === directory;
   } catch {
     return false;
   }
@@ -133,7 +178,7 @@ async function readConfig(file: string): Promise<string | undefined> {
 function parseConfig(
   file: string,
   contents: string,
-): readonly ReviewerConfig[] {
+): z.infer<typeof ConfigSchema> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(contents) as unknown;
@@ -160,12 +205,16 @@ function parseConfig(
     });
     throw new Error(`${file}: ${descriptions.join("; ")}`);
   }
-  return result.data.reviewers;
+  return result.data;
 }
 
-export async function loadReviewers(cwd: string): Promise<ReviewerSetup> {
+export async function loadReviewers(
+  cwd: string,
+  shared?: SharedReviewers,
+): Promise<ReviewerSetup> {
   const start = path.resolve(cwd);
-  const top = (await gitRoot(start)) ?? start;
+  const repository = await gitRoot(start);
+  const top = repository ?? start;
   for (let directory = start; ; directory = path.dirname(directory)) {
     const file = path.join(directory, CONFIG_FILE);
     const contents = await readConfig(file);
@@ -173,10 +222,21 @@ export async function loadReviewers(cwd: string): Promise<ReviewerSetup> {
       return {
         kind: "configured",
         root: directory,
-        reviewers: parseConfig(file, contents),
+        ...parseConfig(file, contents),
       };
     }
     if (directory === top) {
+      if (
+        repository !== undefined &&
+        shared !== undefined &&
+        shared.roots.has(repository) &&
+        (await isRepositoryRoot(repository))
+      )
+        return {
+          kind: "shared",
+          root: repository,
+          reviewers: shared.reviewers,
+        };
       return {
         kind: "default",
         root: start,

@@ -1,6 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { MeasuredTotal, StatsSnapshot } from "./pair-stats.js";
 import type { ReviewStore } from "./review-store.js";
+import { matchingReviewers, type SessionSetup } from "./reviewers.js";
 
 function measured(
   total: MeasuredTotal,
@@ -15,7 +16,7 @@ function measured(
   return `${value} (${coverage} ${String(total.measured)}/${String(calls)})`;
 }
 
-function terminalLabel(value: string): string {
+export function terminalLabel(value: string): string {
   let label = "";
   for (const character of value)
     label += character >= " " && character <= "~" ? character : "?";
@@ -82,7 +83,42 @@ export function statsLines(
   return lines;
 }
 
-export class StatsView {
+export function coverageLines(
+  directory: string,
+  setup: SessionSetup,
+  file?: string,
+): string[] {
+  const label = terminalLabel(directory);
+  if (setup.kind === "failed")
+    return [`${label}: ${terminalLabel(setup.error)}`];
+  if (setup.kind === "default" && directory !== ".")
+    return [`${label}: no configuration, not reviewed`];
+  const source = setup.kind === "configured" ? "local" : setup.kind;
+  const reviewers =
+    file === undefined
+      ? setup.reviewers
+      : matchingReviewers(file, setup.reviewers);
+  const count = `${String(reviewers.length)} reviewer${reviewers.length === 1 ? "" : "s"}`;
+  const heading = `${label} (${source}): ${count}`;
+  if (setup.kind === "shared" && file === undefined)
+    return [`${heading} from the session configuration`];
+  const lines = [heading];
+  for (const reviewer of reviewers) {
+    const except =
+      reviewer.exclude.length === 0
+        ? ""
+        : ` except ${reviewer.exclude.join(", ")}`;
+    lines.push(
+      terminalLabel(
+        `  #${String(setup.reviewers.indexOf(reviewer) + 1)} ${reviewer.model}: ${reviewer.prompt.slice(0, 80)}`,
+      ),
+      terminalLabel(`    ${reviewer.include.join(", ")}${except}`),
+    );
+  }
+  return lines;
+}
+
+export class ReportView {
   private closeCurrent: (() => void) | undefined;
 
   close(): void {
@@ -92,7 +128,7 @@ export class StatsView {
 
   async open(ctx: ExtensionContext, lines: readonly string[]): Promise<void> {
     this.close();
-    const unavailable = "/pair-stats requires an interactive terminal (TUI).";
+    const unavailable = "This report requires an interactive terminal (TUI).";
     if (!ctx.hasUI) throw new Error(unavailable);
 
     const mode = (ctx as Partial<ExtensionContext>).mode;

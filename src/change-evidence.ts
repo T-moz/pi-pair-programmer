@@ -293,10 +293,16 @@ interface PinnedGit {
   excluded: string[];
 }
 
+export async function gitToplevel(
+  root: string,
+  signal = AbortSignal.timeout(CAPTURE_TIMEOUT_MS),
+): Promise<string> {
+  const output = await git(root, ["rev-parse", "--show-toplevel"], signal);
+  return path.normalize(output.replace(/\r?\n$/u, ""));
+}
+
 async function pinGit(root: string, signal: AbortSignal): Promise<PinnedGit> {
-  const toplevel = (
-    await git(root, ["rev-parse", "--show-toplevel"], signal)
-  ).trim();
+  const toplevel = await gitToplevel(root, signal);
   const commit = await optionalRevision(root, "HEAD^{commit}", signal);
   const tree =
     commit === undefined
