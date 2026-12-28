@@ -1,0 +1,6 @@
+# Settings for OMP reviewers with file tools. Their read tool must stay offline,
+# and a reviewed repository must not start its own MCP servers.
+fetch:
+  enabled: false
+mcp:
+  enableProjectConfig: false
