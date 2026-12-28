@@ -154,7 +154,7 @@ export async function isRepositoryRoot(directory: string): Promise<boolean> {
   }
 }
 
-async function gitRoot(start: string): Promise<string | undefined> {
+export async function gitRoot(start: string): Promise<string | undefined> {
   let directory = start;
   while (!(await exists(path.join(directory, ".git")))) {
     const parent = path.dirname(directory);
