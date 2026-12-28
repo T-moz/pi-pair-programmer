@@ -10,7 +10,15 @@ import type {
   ExtensionCommandContext,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { afterEach, beforeEach, expect, it, vi, type Mock } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from "vitest";
 import { z } from "zod";
 import * as changeEvidence from "../src/change-evidence.js";
 import pairProgrammer from "../src/index.js";
@@ -200,6 +208,7 @@ const directories: string[] = [];
 let testSession = "";
 let activeTools: string[] = [];
 let allowedTools: string[] | undefined;
+let overriddenTools: string[] = [];
 
 async function setup(
   host: "pi" | "omp" = "pi",
@@ -289,6 +298,13 @@ async function setup(
     },
     sendMessage,
     getActiveTools: () => [...activeTools],
+    getAllTools: () =>
+      ["read", "bash", "edit", "write", "grep", "find"].map((name) => ({
+        name,
+        sourceInfo: {
+          source: overriddenTools.includes(name) ? "extension" : "builtin",
+        },
+      })),
     setActiveTools(names: string[]) {
       activeTools = names.filter(
         (name) => allowedTools === undefined || allowedTools.includes(name),
@@ -444,6 +460,7 @@ beforeEach(() => {
   testSession = randomUUID();
   activeTools = ["read", "pair_programmer_decide"];
   allowedTools = undefined;
+  overriddenTools = [];
   lifecycleLog.mockClear();
   realpathPauses.clear();
   matchingCalls.clear();
@@ -2252,7 +2269,6 @@ it.each(["pi", "omp"] as const)(
           };
     const gatedCalls = [
       { toolName: "read", input: { path: "xd://another_tool" } },
-      { toolName: "read", input: {} },
       { toolName: "bash", input: { command: "npm run check" } },
       { toolName: "todo", input: { op: "done", task: "Verify" } },
       { toolName: "edit", input: { path: "xd://pair_programmer_decide" } },
@@ -2327,6 +2343,128 @@ it.each(["pi", "omp"] as const)(
       expect(await environment.emit("tool_call", call)).toBeUndefined();
     }
     await environment.emit("session_shutdown");
+  },
+);
+
+describe.each(["pi", "omp"] as const)(
+  "reading before deciding on %s",
+  (host) => {
+    const reads = [
+      { toolName: "read", input: { path: "src/main.ts:10-20" } },
+      { toolName: "grep", input: { pattern: "GameId" } },
+      { toolName: "find", input: { pattern: "*.ts", path: "src" } },
+    ];
+
+    async function withFindings(count: number): Promise<{
+      environment: Awaited<ReturnType<typeof setup>>;
+      decideAll: () => Promise<void>;
+    }> {
+      const environment = await setup(host);
+      const file = path.join(environment.cwd, "change.ts");
+      await fsPromises.writeFile(file, "one();\ntwo();\n");
+      vi.mocked(reviewFile)
+        .mockResolvedValueOnce(
+          ["one()", "two()"].slice(0, count).map((quote, index) => ({
+            line: index + 1,
+            title: `Unsafe ${quote}`,
+            quote,
+            evidence: `${quote} can throw`,
+          })),
+        )
+        .mockResolvedValue([]);
+      await environment.emit("tool_result", {
+        toolName: "write",
+        input: { path: file },
+        isError: false,
+      });
+      await advanceReviews(() => {
+        expect(findings(environment.entries)).toHaveLength(count);
+      });
+      return {
+        environment,
+        decideAll: async () => {
+          for (const { id } of findings(environment.entries))
+            await environment.decide("decision", {
+              findingId: id,
+              decision: "reject",
+              reason: "Checked the callers",
+            });
+        },
+      };
+    }
+
+    it("blocks the first read with the finding, then lets the agent look", async () => {
+      const { environment, decideAll } = await withFindings(2);
+      expect(await environment.emit("tool_call", reads[0])).toMatchObject({
+        block: true,
+        reason: expect.stringMatching(
+          /Unsafe one\(\)[\s\S]*Unsafe two\(\)[\s\S]*read or search files/,
+        ) as unknown,
+      });
+      for (const call of reads)
+        expect(await environment.emit("tool_call", call)).toBeUndefined();
+      for (const toolName of ["bash", "edit", "write"])
+        expect(
+          await environment.emit("tool_call", { toolName, input: {} }),
+        ).toMatchObject({ block: true });
+      const [first] = findings(environment.entries);
+      await environment.decide("decision", {
+        findingId: first?.id ?? "",
+        decision: "reject",
+        reason: "Checked the callers",
+      });
+      expect(
+        await environment.emit("tool_call", { toolName: "bash", input: {} }),
+      ).toMatchObject({ block: true });
+      await decideAll();
+      expect(
+        await environment.emit("tool_call", { toolName: "bash", input: {} }),
+      ).toBeUndefined();
+    });
+
+    it("still blocks a read when a queued finding has not reached the model", async () => {
+      const { environment } = await withFindings(1);
+      environment.isIdle.mockReturnValue(true);
+      await environment.emit("agent_settled");
+      expect(environment.sendMessage).toHaveBeenCalledOnce();
+      expect(await environment.emit("tool_call", reads[0])).toMatchObject({
+        block: true,
+        reason: expect.stringContaining("Unsafe one()") as unknown,
+      });
+    });
+
+    it("allows a read at once when the finding is in the model's context", async () => {
+      const { environment } = await withFindings(1);
+      await environment.emit("turn_end");
+      const [message] = environment.sendMessage.mock.calls[0] ?? [];
+      await environment.emit("context", {
+        messages: [{ role: "custom", ...message }],
+      });
+      expect(await environment.emit("tool_call", reads[0])).toBeUndefined();
+    });
+
+    it("keeps addresses and replaced tools blocked", async () => {
+      const { environment } = await withFindings(1);
+      await environment.emit("tool_call", reads[0]);
+      for (const target of [
+        "xd://another_tool",
+        " XD://another_tool",
+        "ssh:/host/file",
+        "https://example.com",
+        "www.example.com",
+        "src/main.ts;xd://another_tool",
+      ])
+        expect(
+          await environment.emit("tool_call", {
+            toolName: "read",
+            input: { path: target },
+          }),
+        ).toMatchObject({ block: true });
+      overriddenTools = ["read"];
+      expect(await environment.emit("tool_call", reads[0])).toMatchObject({
+        block: true,
+      });
+    });
   },
 );
 

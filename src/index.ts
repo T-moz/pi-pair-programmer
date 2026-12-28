@@ -16,6 +16,7 @@ import {
   type TaskBaseline,
 } from "./change-evidence.js";
 import { requireInChildSessions } from "./child-extensions.js";
+import { looksUpFiles } from "./file-lookup.js";
 import { FindingAdmission, findingId } from "./finding-admission.js";
 import { createPairLogger, type PairLogger } from "./logger.js";
 import type { ModelCallObserver } from "./model-usage.js";
@@ -198,7 +199,7 @@ function describe(findings: readonly Finding[]): string {
     (finding) =>
       `- ${finding.id} ${finding.file}:${String(finding.line)} ${finding.title}\n  ${finding.evidence}`,
   );
-  return `Review findings:\n${lines.join("\n")}\nAccept or reject every finding with pair_programmer_decide(findingId, decision, reason) before using another tool. Give a concrete reason for each decision.`;
+  return `Review findings:\n${lines.join("\n")}\nAccept or reject every finding with pair_programmer_decide(findingId, decision, reason). You may first read or search files with the built-in tools to check a finding, but every other tool stays blocked until you decide. Give a concrete reason for each decision.`;
 }
 
 function acceptedReview(finding: Finding, reason: string): string {
@@ -279,7 +280,10 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
   const versions = new Map<string, number>();
   const reviewed = new Map<string, string>();
   const timers = new Map<string, NodeJS.Timeout>();
+  /** Findings sent to the agent, so that they do not wake it twice. */
   const presented = new Set<string>();
+  /** Findings whose text is in a model request or a blocked call's result. */
+  const seen = new Set<string>();
   let wakeTimer: NodeJS.Timeout | undefined;
   let wakePending = false;
   const controllers = new Map<AbortController, string>();
@@ -377,6 +381,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
     wakeTimer = undefined;
     wakePending = false;
     presented.clear();
+    seen.clear();
   }
 
   function deliverable(): readonly Finding[] {
@@ -1274,6 +1279,15 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
       });
   }
 
+  function isBuiltIn(toolName: string): boolean {
+    return pi
+      .getAllTools()
+      .some(
+        (tool) =>
+          tool.name === toolName && tool.sourceInfo.source === "builtin",
+      );
+  }
+
   pi.on("session_start", startSession);
   const beforeSessionChange = (): void => {
     stopWatching();
@@ -1356,7 +1370,10 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
             typeof message.content === "string" &&
             message.content.includes(finding.id),
         );
-        for (const finding of relevant) presented.add(finding.id);
+        for (const finding of relevant) {
+          presented.add(finding.id);
+          seen.add(finding.id);
+        }
         return relevant.length === 0
           ? []
           : [{ ...message, content: describe(relevant) }];
@@ -1416,7 +1433,16 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
     deliver();
     const outstanding = store.outstanding();
     if (outstanding.length === 0) return prepareCheckout(event, ctx);
-    for (const finding of outstanding) presented.add(finding.id);
+    if (
+      outstanding.every((finding) => seen.has(finding.id)) &&
+      looksUpFiles(event.toolName, event.input) &&
+      isBuiltIn(event.toolName)
+    )
+      return;
+    for (const finding of outstanding) {
+      presented.add(finding.id);
+      seen.add(finding.id);
+    }
     return { block: true, reason: describe(outstanding) };
   });
 
@@ -1424,7 +1450,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
     name: DECISION_TOOL,
     label: "Decide review finding",
     description:
-      "Accept or reject one delivered review finding and explain why before coding continues",
+      "Accept or reject one delivered review finding and explain why. You may read or search files first to check it, but must decide before using any other tool",
     parameters: DecisionParameters,
     execute(_toolCallId, params) {
       checkReset?.();
