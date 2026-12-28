@@ -110,6 +110,13 @@ export async function observeJudgment<T>(
   }
 }
 
+/**
+ * Records that repeat earlier messages, tool results included, so their size
+ * grows with the run. Nothing is read from them.
+ */
+const REPEATED_MESSAGES = /^\{"type":"(?:agent|turn)_end"/u;
+const MAX_RECORD_BYTES = 1024 * 1024;
+
 export class ReviewEventStream {
   private readonly model: string;
   private readonly observer: ModelCallObserver | undefined;
@@ -144,11 +151,17 @@ export class ReviewEventStream {
       this.accept(line);
       newline = this.buffer.indexOf("\n");
     }
-    this.checkRecordSize(this.buffer);
+    const repeated = REPEATED_MESSAGES.exec(this.buffer);
+    // Keep only the start, which is enough to skip the rest of the record.
+    if (repeated === null) this.checkRecordSize(this.buffer);
+    else this.buffer = repeated[0];
   }
 
   private checkRecordSize(record: string): void {
-    if (Buffer.byteLength(record) <= 1024 * 1024) {
+    if (
+      Buffer.byteLength(record) <= MAX_RECORD_BYTES ||
+      REPEATED_MESSAGES.test(record)
+    ) {
       return;
     }
 
@@ -180,7 +193,7 @@ export class ReviewEventStream {
   }
 
   private accept(line: string): void {
-    if (line.length === 0) return;
+    if (line.length === 0 || REPEATED_MESSAGES.test(line)) return;
     try {
       const event = record(JSON.parse(line) as unknown);
       if (typeof event?.["type"] !== "string") {

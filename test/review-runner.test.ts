@@ -497,6 +497,12 @@ it("rejects oversized individual JSON records and decoded answers", async () => 
     `${JSON.stringify({ type: "message_end", message: { role: "user", content: "x".repeat(1024 * 1024) } })}\n`,
   );
   await expect(untrusted).rejects.toThrow("Reviewer output exceeded limit");
+  const tool = subprocess();
+  const image = reviewFile({ ...request(), tools: ["read"] });
+  tool.child.stdout.write(
+    `{"type":"tool_execution_end","result":"${"x".repeat(1024 * 1024)}`,
+  );
+  await expect(image).rejects.toThrow("Reviewer output exceeded limit");
   const second = subprocess();
   const answer = reviewFile(request());
   finishText(second.child, "漢".repeat(90_000));
@@ -1328,3 +1334,21 @@ it("ignores an explanation before the answer only after file checks", async () =
   finishText(child, `It is unused.\n\n${answer}`);
   await expect(pending).rejects.toThrow("not valid JSON");
 });
+
+it.each(["agent_end", "turn_end"])(
+  "completes a review whose %s record repeats more than 1 MiB of tool results",
+  async (type) => {
+    const { child } = subprocess();
+    const pending = reviewFile({ ...request(), tools: ["read"] });
+    const record = `${JSON.stringify({
+      type,
+      messages: Array.from({ length: 30 }, () => "\n".repeat(50_000)),
+    })}\n`;
+    child.stdout.write(record);
+    for (let index = 0; index < record.length; index += 65_536)
+      child.stdout.write(record.slice(index, index + 65_536));
+    finish(child, [valid]);
+    await expect(pending).resolves.toEqual([valid]);
+    expect(child.kill).not.toHaveBeenCalled();
+  },
+);
