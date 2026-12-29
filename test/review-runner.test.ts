@@ -1,4 +1,5 @@
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { access } from "node:fs/promises";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, expect, it, vi, type Mock } from "vitest";
@@ -36,7 +37,7 @@ const systemOne = vi.hoisted(() =>
   >(),
 );
 
-vi.mock("node:child_process", () => ({ spawn: vi.fn() }));
+vi.mock("node:child_process", () => ({ spawn: vi.fn(), execFile: vi.fn() }));
 vi.mock("@typesafe-ai/sdk", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   TypeSafeClient: class {
@@ -496,6 +497,12 @@ it("rejects oversized individual JSON records and decoded answers", async () => 
     `${JSON.stringify({ type: "message_end", message: { role: "user", content: "x".repeat(1024 * 1024) } })}\n`,
   );
   await expect(untrusted).rejects.toThrow("Reviewer output exceeded limit");
+  const tool = subprocess();
+  const image = reviewFile({ ...request(), tools: ["read"] });
+  tool.child.stdout.write(
+    `{"type":"tool_execution_end","result":"${"x".repeat(1024 * 1024)}`,
+  );
+  await expect(image).rejects.toThrow("Reviewer output exceeded limit");
   const second = subprocess();
   const answer = reviewFile(request());
   finishText(second.child, "漢".repeat(90_000));
@@ -1261,3 +1268,87 @@ it("keeps tool guidance out of the prompt of a reviewer without tools", async ()
   finish(child, []);
   await expect(pending).resolves.toEqual([]);
 });
+
+it.each([
+  ["pi", "read,grep,find,ls", []],
+  [
+    "omp",
+    "read,grep,glob",
+    ["omp-reviewer.config.yml", "omp-reviewer-guard.ts"],
+  ],
+] as const)(
+  "runs a %s reviewer with file tools without installed extensions",
+  async (host, names, files) => {
+    const original = [...process.argv];
+    process.argv[1] = path.join(process.cwd(), "pi-entry.mjs");
+    try {
+      const { child } = subprocess();
+      const pending = reviewFile({
+        ...request(host),
+        tools: ["read", "grep", "find", "ls"],
+      });
+      const args = vi.mocked(spawn).mock.calls[0]?.[1] ?? [];
+      const valueOf = (flag: string): string | undefined =>
+        args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
+      expect(valueOf("--tools")).toBe(names);
+      expect(args).toContain("--no-extensions");
+      const loaded = [valueOf("--config"), valueOf("--extension")].filter(
+        (file) => file !== undefined,
+      );
+      expect(loaded.map((file) => path.basename(file))).toEqual(files);
+      await Promise.all(loaded.map((file) => access(file)));
+      const systemPrompt = valueOf("--system-prompt");
+      expect(systemPrompt).toContain(
+        `check other files of the repository: ${names.replaceAll(",", ", ")}.`,
+      );
+      expect(systemPrompt).toContain(
+        "together with what you checked in the repository",
+      );
+      expect(systemPrompt).not.toContain("outside facts");
+      finish(child, [valid]);
+      await expect(pending).resolves.toEqual([valid]);
+    } finally {
+      process.argv.splice(0, process.argv.length, ...original);
+    }
+  },
+);
+
+it("ignores an explanation before the answer only after file checks", async () => {
+  const answer = JSON.stringify({ findings: [valid] });
+  for (const text of [
+    answer,
+    `It is used in other.ts.\n\n${answer}`,
+    `Checked:\n\`\`\`json\n${answer}\n\`\`\``,
+  ]) {
+    const { child } = subprocess();
+    const pending = reviewFile({ ...request(), tools: ["read"] });
+    finishText(child, text);
+    await expect(pending).resolves.toEqual([valid]);
+  }
+  const unanswered = subprocess();
+  const silent = reviewFile({ ...request(), tools: ["read"] });
+  finishText(unanswered.child, "It is used in other.ts.");
+  await expect(silent).rejects.toThrow("not valid JSON");
+  const { child } = subprocess();
+  const pending = reviewFile(request());
+  finishText(child, `It is unused.\n\n${answer}`);
+  await expect(pending).rejects.toThrow("not valid JSON");
+});
+
+it.each(["agent_end", "turn_end"])(
+  "completes a review whose %s record repeats more than 1 MiB of tool results",
+  async (type) => {
+    const { child } = subprocess();
+    const pending = reviewFile({ ...request(), tools: ["read"] });
+    const record = `${JSON.stringify({
+      type,
+      messages: Array.from({ length: 30 }, () => "\n".repeat(50_000)),
+    })}\n`;
+    child.stdout.write(record);
+    for (let index = 0; index < record.length; index += 65_536)
+      child.stdout.write(record.slice(index, index + 65_536));
+    finish(child, [valid]);
+    await expect(pending).resolves.toEqual([valid]);
+    expect(child.kill).not.toHaveBeenCalled();
+  },
+);

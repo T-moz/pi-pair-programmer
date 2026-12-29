@@ -10,7 +10,15 @@ import type {
   ExtensionCommandContext,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { afterEach, beforeEach, expect, it, vi, type Mock } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from "vitest";
 import { z } from "zod";
 import * as changeEvidence from "../src/change-evidence.js";
 import pairProgrammer from "../src/index.js";
@@ -200,6 +208,7 @@ const directories: string[] = [];
 let testSession = "";
 let activeTools: string[] = [];
 let allowedTools: string[] | undefined;
+let overriddenTools: string[] = [];
 
 async function setup(
   host: "pi" | "omp" = "pi",
@@ -289,6 +298,13 @@ async function setup(
     },
     sendMessage,
     getActiveTools: () => [...activeTools],
+    getAllTools: () =>
+      ["read", "bash", "edit", "write", "grep", "find"].map((name) => ({
+        name,
+        sourceInfo: {
+          source: overriddenTools.includes(name) ? "extension" : "builtin",
+        },
+      })),
     setActiveTools(names: string[]) {
       activeTools = names.filter(
         (name) => allowedTools === undefined || allowedTools.includes(name),
@@ -444,6 +460,7 @@ beforeEach(() => {
   testSession = randomUUID();
   activeTools = ["read", "pair_programmer_decide"];
   allowedTools = undefined;
+  overriddenTools = [];
   lifecycleLog.mockClear();
   realpathPauses.clear();
   matchingCalls.clear();
@@ -2252,7 +2269,6 @@ it.each(["pi", "omp"] as const)(
           };
     const gatedCalls = [
       { toolName: "read", input: { path: "xd://another_tool" } },
-      { toolName: "read", input: {} },
       { toolName: "bash", input: { command: "npm run check" } },
       { toolName: "todo", input: { op: "done", task: "Verify" } },
       { toolName: "edit", input: { path: "xd://pair_programmer_decide" } },
@@ -2327,6 +2343,128 @@ it.each(["pi", "omp"] as const)(
       expect(await environment.emit("tool_call", call)).toBeUndefined();
     }
     await environment.emit("session_shutdown");
+  },
+);
+
+describe.each(["pi", "omp"] as const)(
+  "reading before deciding on %s",
+  (host) => {
+    const reads = [
+      { toolName: "read", input: { path: "src/main.ts:10-20" } },
+      { toolName: "grep", input: { pattern: "GameId" } },
+      { toolName: "find", input: { pattern: "*.ts", path: "src" } },
+    ];
+
+    async function withFindings(count: number): Promise<{
+      environment: Awaited<ReturnType<typeof setup>>;
+      decideAll: () => Promise<void>;
+    }> {
+      const environment = await setup(host);
+      const file = path.join(environment.cwd, "change.ts");
+      await fsPromises.writeFile(file, "one();\ntwo();\n");
+      vi.mocked(reviewFile)
+        .mockResolvedValueOnce(
+          ["one()", "two()"].slice(0, count).map((quote, index) => ({
+            line: index + 1,
+            title: `Unsafe ${quote}`,
+            quote,
+            evidence: `${quote} can throw`,
+          })),
+        )
+        .mockResolvedValue([]);
+      await environment.emit("tool_result", {
+        toolName: "write",
+        input: { path: file },
+        isError: false,
+      });
+      await advanceReviews(() => {
+        expect(findings(environment.entries)).toHaveLength(count);
+      });
+      return {
+        environment,
+        decideAll: async () => {
+          for (const { id } of findings(environment.entries))
+            await environment.decide("decision", {
+              findingId: id,
+              decision: "reject",
+              reason: "Checked the callers",
+            });
+        },
+      };
+    }
+
+    it("blocks the first read with the finding, then lets the agent look", async () => {
+      const { environment, decideAll } = await withFindings(2);
+      expect(await environment.emit("tool_call", reads[0])).toMatchObject({
+        block: true,
+        reason: expect.stringMatching(
+          /Unsafe one\(\)[\s\S]*Unsafe two\(\)[\s\S]*read or search files/,
+        ) as unknown,
+      });
+      for (const call of reads)
+        expect(await environment.emit("tool_call", call)).toBeUndefined();
+      for (const toolName of ["bash", "edit", "write"])
+        expect(
+          await environment.emit("tool_call", { toolName, input: {} }),
+        ).toMatchObject({ block: true });
+      const [first] = findings(environment.entries);
+      await environment.decide("decision", {
+        findingId: first?.id ?? "",
+        decision: "reject",
+        reason: "Checked the callers",
+      });
+      expect(
+        await environment.emit("tool_call", { toolName: "bash", input: {} }),
+      ).toMatchObject({ block: true });
+      await decideAll();
+      expect(
+        await environment.emit("tool_call", { toolName: "bash", input: {} }),
+      ).toBeUndefined();
+    });
+
+    it("still blocks a read when a queued finding has not reached the model", async () => {
+      const { environment } = await withFindings(1);
+      environment.isIdle.mockReturnValue(true);
+      await environment.emit("agent_settled");
+      expect(environment.sendMessage).toHaveBeenCalledOnce();
+      expect(await environment.emit("tool_call", reads[0])).toMatchObject({
+        block: true,
+        reason: expect.stringContaining("Unsafe one()") as unknown,
+      });
+    });
+
+    it("allows a read at once when the finding is in the model's context", async () => {
+      const { environment } = await withFindings(1);
+      await environment.emit("turn_end");
+      const [message] = environment.sendMessage.mock.calls[0] ?? [];
+      await environment.emit("context", {
+        messages: [{ role: "custom", ...message }],
+      });
+      expect(await environment.emit("tool_call", reads[0])).toBeUndefined();
+    });
+
+    it("keeps addresses and replaced tools blocked", async () => {
+      const { environment } = await withFindings(1);
+      await environment.emit("tool_call", reads[0]);
+      for (const target of [
+        "xd://another_tool",
+        " XD://another_tool",
+        "ssh:/host/file",
+        "https://example.com",
+        "www.example.com",
+        "src/main.ts;xd://another_tool",
+      ])
+        expect(
+          await environment.emit("tool_call", {
+            toolName: "read",
+            input: { path: target },
+          }),
+        ).toMatchObject({ block: true });
+      overriddenTools = ["read"];
+      expect(await environment.emit("tool_call", reads[0])).toMatchObject({
+        block: true,
+      });
+    });
   },
 );
 
@@ -4774,6 +4912,93 @@ it("applies one reviewer list independently in the session and each additional r
     );
   });
   expect(environment.notify).not.toHaveBeenCalled();
+  await environment.emit("session_shutdown");
+});
+
+it("runs only reviewers with file tools at the root of the reviewed file's repository", async () => {
+  const reviewers = [["read", "grep"], undefined].map((tools) => ({
+    model: "current",
+    prompt: tools === undefined ? "Without tools" : "With file tools",
+    include: ["**/*.ts"],
+    exclude: [],
+    tools,
+  }));
+  const local = JSON.stringify({ reviewers });
+  const shared = await otherCheckout(local);
+  await fsPromises.rm(path.join(shared, reviewerModule.CONFIG_FILE));
+  const nested = await otherCheckout(local);
+  await fsPromises.rename(
+    path.join(nested, reviewerModule.CONFIG_FILE),
+    path.join(nested, "app", reviewerModule.CONFIG_FILE),
+  );
+  const plain = await otherCheckout(local);
+  await fsPromises.rm(path.join(plain, ".git"), { recursive: true });
+  await fsPromises.rename(
+    path.join(plain, reviewerModule.CONFIG_FILE),
+    path.join(plain, "app", "src", reviewerModule.CONFIG_FILE),
+  );
+  const environment = await setup("pi", false, false, async (cwd, ctx) => {
+    await fsPromises.mkdir(path.join(cwd, "app", "src"), { recursive: true });
+    Object.assign(ctx, { cwd: path.join(cwd, "app") });
+    await fsPromises.writeFile(
+      path.join(cwd, reviewerModule.CONFIG_FILE),
+      JSON.stringify({
+        additionalRoots: [await sessionPath(cwd, shared)],
+        reviewers,
+      }),
+    );
+    await fsPromises.mkdir(path.join(cwd, ".git"));
+  });
+  const session = environment.cwd;
+  const sessionFolder = path.join(session, "app");
+  vi.mocked(reviewFile).mockResolvedValue([]);
+  let revision = 0;
+  const review = async (
+    folder: string,
+  ): Promise<{ displayed: string; requests: unknown }> => {
+    vi.mocked(reviewFile).mockClear();
+    const file = path.join(folder, "app", "src", "feature.ts");
+    revision += 1;
+    await editOutside(
+      environment,
+      file,
+      `export const id = ${String(revision)};\n`,
+    );
+    await advanceReviews(() => {
+      expect(reviewFile).toHaveBeenCalledTimes(2);
+    });
+    return {
+      displayed: await sessionPath(session, file),
+      requests: Object.fromEntries(
+        vi
+          .mocked(reviewFile)
+          .mock.calls.map(([{ prompt, cwd, file: shown }]) => [
+            prompt,
+            { cwd, file: shown },
+          ]),
+      ),
+    };
+  };
+  for (const [folder, root, file] of [
+    [session, session, "app/src/feature.ts"],
+    [shared, shared, "app/src/feature.ts"],
+    [nested, nested, "app/src/feature.ts"],
+    [plain, path.join(plain, "app", "src"), "feature.ts"],
+  ] as const) {
+    const { displayed, requests } = await review(folder);
+    expect(requests).toEqual({
+      "With file tools": { cwd: await fsPromises.realpath(root), file },
+      "Without tools": { cwd: sessionFolder, file: displayed },
+    });
+  }
+  await fsPromises.rm(path.join(session, ".git"), { recursive: true });
+  const { requests } = await review(session);
+  expect(requests).toMatchObject({
+    "With file tools": {
+      cwd: await fsPromises.realpath(session),
+      file: "app/src/feature.ts",
+    },
+  });
   await environment.emit("session_shutdown");
 });
 
