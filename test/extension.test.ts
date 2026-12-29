@@ -5751,7 +5751,7 @@ it("reports instead of reviewing a bulk change outside write and edit", async ()
   expect(await settled(environment)).toBeUndefined();
   expect(reviewFile).not.toHaveBeenCalled();
   expect(environment.notify).toHaveBeenCalledExactlyOnceWith(
-    "Pair Programmer skipped 21 files changed outside write and edit: it reviews at most 20 at once.",
+    `Pair Programmer skipped 21 files changed outside write and edit in ${path.basename(environment.cwd)}: it reviews at most 20 per repository at once.`,
     "warning",
   );
   expect(loggedWith("workspace.changed", "bulk_change")).toEqual([
@@ -5874,3 +5874,533 @@ it.each(["resolve", "reject"] as const)(
     await environment.emit("session_shutdown");
   },
 );
+
+const scriptReviewers = {
+  reviewers: [
+    {
+      model: "current",
+      prompt: "Review the API",
+      include: ["api/**/*.py"],
+      exclude: ["**/test_*.py"],
+    },
+  ],
+};
+
+async function writeFiles(
+  folder: string,
+  files: Record<string, string>,
+): Promise<void> {
+  for (const [file, source] of Object.entries(files)) {
+    const target = path.join(folder, file);
+    await fsPromises.mkdir(path.dirname(target), { recursive: true });
+    await fsPromises.writeFile(target, source);
+  }
+}
+
+async function siblingRepository(
+  files?: Record<string, string>,
+  prefix = "pair-programmer-sibling-",
+): Promise<string> {
+  const directory = await fsPromises.realpath(
+    await fsPromises.mkdtemp(path.join(tmpdir(), prefix)),
+  );
+  directories.push(directory);
+  await writeFiles(directory, files ?? { "api/main.py": "first = 1\n" });
+  await commitRepository(directory);
+  return directory;
+}
+
+/** A headless session in its own repository that lists `siblings`. */
+async function scanningWorkspace(
+  siblings: readonly string[],
+  host: "pi" | "omp" = "pi",
+  beforeStart?: Parameters<typeof setup>[3],
+): ReturnType<typeof setup> {
+  return setup(host, false, true, async (cwd, ctx, emit) => {
+    const canonical = await fsPromises.realpath(cwd);
+    await writeFiles(cwd, {
+      "api/main.py": "first = 1\n",
+      [reviewerModule.CONFIG_FILE]: JSON.stringify({
+        ...scriptReviewers,
+        additionalRoots: siblings.map((sibling) =>
+          path.relative(canonical, sibling),
+        ),
+      }),
+    });
+    await headlessRepository(cwd, ctx);
+    await beforeStart?.(cwd, ctx, emit);
+  });
+}
+
+async function endTurn(environment: {
+  emit: (name: string, event?: unknown) => Promise<unknown>;
+}): Promise<void> {
+  await environment.emit("turn_end");
+  expect(await settled(environment)).toBeUndefined();
+}
+
+function reviewedFiles(): string[] {
+  return vi
+    .mocked(reviewFile)
+    .mock.calls.map(([request]) => request.file)
+    .toSorted((left, right) => left.localeCompare(right));
+}
+
+it.each(["pi", "omp"] as const)(
+  "%s reviews what the shell changed in an additional root since the session started",
+  async (host) => {
+    const sibling = await siblingRepository({
+      "api/changed.py": "first = 1\n",
+      "api/committed.py": "first = 1\n",
+      "api/dirty.py": "first = 1\n",
+      "api/unchanged.py": "first = 1\n",
+    });
+    await writeFiles(sibling, {
+      "api/dirty.py": "first = 2\n",
+      "api/untracked.py": "first = 1\n",
+    });
+    const environment = await scanningWorkspace([sibling], host);
+    vi.mocked(reviewFile).mockResolvedValue([]);
+    await endTurn(environment);
+    expect(reviewFile).not.toHaveBeenCalled();
+
+    await writeFiles(sibling, { "api/committed.py": "first = 1\nnext = 2\n" });
+    await commitRepository(sibling);
+    await writeFiles(sibling, {
+      "api/changed.py": "first = 1\nnext = 2\n",
+      "api/created.py": "first = 1\n",
+      "api/test_created.py": "first = 1\n",
+    });
+    await endTurn(environment);
+    const label = await sessionPath(environment.cwd, sibling);
+    expect(reviewedFiles()).toEqual([
+      `${label}/api/changed.py`,
+      `${label}/api/committed.py`,
+      `${label}/api/created.py`,
+    ]);
+    const changes = new Map(
+      vi
+        .mocked(reviewFile)
+        .mock.calls.map(([request]) => [
+          path.basename(request.file),
+          request.changes,
+        ]),
+    );
+    const appended = {
+      status: "available",
+      hunks: [{ start: 2, added: 1, removed: [] }],
+    };
+    expect(changes.get("changed.py")).toEqual(appended);
+    expect(changes.get("committed.py")).toEqual(appended);
+    expect(changes.get("created.py")).toEqual({
+      status: "available",
+      hunks: [{ start: 1, added: 2, removed: [] }],
+    });
+
+    await endTurn(environment);
+    expect(reviewFile).toHaveBeenCalledTimes(3);
+    expect(environment.notify).not.toHaveBeenCalled();
+    await environment.emit("session_shutdown");
+  },
+);
+
+it("reviews each version once when edits and shell changes mix in an additional root", async () => {
+  const sibling = await siblingRepository();
+  const environment = await scanningWorkspace([sibling]);
+  const file = path.join(sibling, "api", "main.py");
+  vi.mocked(reviewFile).mockResolvedValue([]);
+  await writeFiles(sibling, { "api/scripted.py": "scripted = 1\n" });
+  await editOutside(environment, file, "first = 2\n");
+  await advanceReviews(() => {
+    expect(reviewFile).toHaveBeenCalledOnce();
+  });
+  await endTurn(environment);
+  const label = await sessionPath(environment.cwd, sibling);
+  expect(reviewedFiles()).toEqual([
+    `${label}/api/main.py`,
+    `${label}/api/scripted.py`,
+  ]);
+  expect(vi.mocked(reviewFile).mock.calls[1]?.[0].changes).toEqual({
+    status: "available",
+    hunks: [{ start: 1, added: 2, removed: [] }],
+  });
+
+  await editOutside(environment, file, "first = 3\n");
+  await endTurn(environment);
+  expect(reviewFile).toHaveBeenCalledTimes(3);
+
+  await editOutside(environment, file, "first=4\n");
+  await fsPromises.writeFile(file, "first = 4\n");
+  await endTurn(environment);
+  await endTurn(environment);
+  expect(
+    vi.mocked(reviewFile).mock.calls.map(([request]) => request.source),
+  ).toEqual(["first = 2\n", "scripted = 1\n", "first = 3\n", "first = 4\n"]);
+  await environment.emit("session_shutdown");
+});
+
+it("keeps the same relative path apart in the session and each additional root", async () => {
+  const first = await siblingRepository();
+  const second = await siblingRepository();
+  const environment = await scanningWorkspace([first, second]);
+  vi.mocked(reviewFile).mockResolvedValue([]);
+  await editOutside(
+    environment,
+    path.join(environment.cwd, "api", "main.py"),
+    "first = 2\n",
+  );
+  await endTurn(environment);
+  expect(reviewedFiles()).toEqual(["api/main.py"]);
+
+  await writeFiles(first, { "api/main.py": "first = 2\n" });
+  await endTurn(environment);
+  expect(reviewedFiles()).toEqual([
+    `${await sessionPath(environment.cwd, first)}/api/main.py`,
+    "api/main.py",
+  ]);
+
+  await writeFiles(second, { "api/main.py": "first = 2\n" });
+  await endTurn(environment);
+  expect(reviewFile).toHaveBeenCalledTimes(3);
+  expect(vi.mocked(reviewFile).mock.calls[2]?.[0].file).toBe(
+    `${await sessionPath(environment.cwd, second)}/api/main.py`,
+  );
+  await environment.emit("session_shutdown");
+});
+
+it("compares files under a sibling's subfolder configurations with the session start", async () => {
+  const local = (prompt: string): string =>
+    JSON.stringify({
+      reviewers: [{ model: "current", prompt, include: ["*.py"], exclude: [] }],
+    });
+  const sibling = await siblingRepository({
+    "api/main.py": "first = 1\n",
+    "jobs/main.py": "first = 1\n",
+    [`jobs/${reviewerModule.CONFIG_FILE}`]: local("Review the jobs"),
+    "tools/main.py": "first = 1\n",
+    [`tools/${reviewerModule.CONFIG_FILE}`]: local("Review the tools"),
+  });
+  const capture = vi.spyOn(changeEvidence, "captureBaseline");
+  const dispose = vi.spyOn(changeEvidence.TaskBaseline.prototype, "dispose");
+  const environment = await scanningWorkspace([sibling]);
+  vi.mocked(reviewFile).mockResolvedValue([]);
+  const changed = "first = 1\nnext = 2\n";
+  await writeFiles(sibling, {
+    "api/main.py": changed,
+    "jobs/main.py": changed,
+  });
+  await editOutside(
+    environment,
+    path.join(sibling, "tools", "main.py"),
+    changed,
+  );
+  await endTurn(environment);
+  const reviews = new Map(
+    vi
+      .mocked(reviewFile)
+      .mock.calls.map(([request]) => [request.prompt, request.changes]),
+  );
+  expect(reviewFile).toHaveBeenCalledTimes(3);
+  for (const prompt of [
+    "Review the API",
+    "Review the jobs",
+    "Review the tools",
+  ])
+    expect(reviews.get(prompt)).toEqual({
+      status: "available",
+      hunks: [{ start: 2, added: 1, removed: [] }],
+    });
+  const captured = capture.mock.calls.map(([root]) => root);
+  expect(captured.filter((root) => root.startsWith(sibling))).toEqual([
+    sibling,
+  ]);
+  await environment.emit("session_shutdown");
+  await vi.waitFor(() => {
+    expect(
+      dispose.mock.contexts.filter(
+        (baseline) =>
+          baseline instanceof changeEvidence.TaskBaseline &&
+          baseline.root === sibling,
+      ),
+    ).toHaveLength(1);
+  });
+  capture.mockRestore();
+  dispose.mockRestore();
+});
+
+it("limits bulk changes per repository and names the skipped one", async () => {
+  const bulky = await siblingRepository(
+    undefined,
+    "pair-programmer-bulk\u{E9}-",
+  );
+  const small = await siblingRepository();
+  const environment = await scanningWorkspace([bulky, small]);
+  vi.mocked(reviewFile).mockResolvedValue([]);
+  const created = (count: number): Record<string, string> =>
+    Object.fromEntries(
+      Array.from({ length: count }, (_, index) => [
+        `api/bulk_${String(index)}.py`,
+        `bulk = ${String(index)}\n`,
+      ]),
+    );
+  await writeFiles(bulky, created(21));
+  await writeFiles(small, created(20));
+  await writeFiles(environment.cwd, { "api/main.py": "first = 2\n" });
+  await endTurn(environment);
+  expect(reviewFile).toHaveBeenCalledTimes(21);
+  const label = await sessionPath(environment.cwd, bulky);
+  expect(reviewedFiles().some((file) => file.startsWith(label))).toBe(false);
+  expect(environment.notify).toHaveBeenCalledExactlyOnceWith(
+    `Pair Programmer skipped 21 files changed outside write and edit in ${label.replaceAll("\u{E9}", "?")}: it reviews at most 20 per repository at once.`,
+    "warning",
+  );
+  await endTurn(environment);
+  expect(reviewFile).toHaveBeenCalledTimes(21);
+  await environment.emit("session_shutdown");
+});
+
+it("scans only additional roots that are canonical Git roots of other repositories, once each", async () => {
+  const sibling = await siblingRepository();
+  const plain = await fsPromises.realpath(
+    await fsPromises.mkdtemp(path.join(tmpdir(), "pair-programmer-plain-")),
+  );
+  directories.push(plain);
+  await fsPromises.symlink(sibling, path.join(plain, "alias"), "dir");
+  const open = vi.spyOn(changeEvidence.WorkspaceChanges, "open");
+  let session = "";
+  const environment = await setup("pi", false, true, async (cwd, ctx) => {
+    session = await fsPromises.realpath(cwd);
+    await writeFiles(cwd, {
+      [reviewerModule.CONFIG_FILE]: JSON.stringify({
+        ...scriptReviewers,
+        additionalRoots: [
+          sibling,
+          sibling,
+          session,
+          plain,
+          path.join(plain, "alias"),
+          path.join(sibling, "api"),
+          path.join(plain, "missing"),
+        ].map((root) => `../${path.relative(path.dirname(session), root)}`),
+      }),
+    });
+    await headlessRepository(cwd, ctx);
+  });
+  expect(open.mock.calls.map(([root]) => root)).toEqual([session, sibling]);
+  vi.mocked(reviewFile).mockResolvedValue([]);
+  await writeFiles(plain, { "api/main.py": "first = 2\n" });
+  await writeFiles(sibling, { "api/main.py": "first = 2\n" });
+  await endTurn(environment);
+  expect(reviewedFiles()).toEqual([
+    `${await sessionPath(environment.cwd, sibling)}/api/main.py`,
+  ]);
+  expect(environment.notify).not.toHaveBeenCalled();
+  open.mockRestore();
+  await environment.emit("session_shutdown");
+});
+
+it("scans the repository around a subfolder project without repeating the project's files", async () => {
+  const environment = await setup("pi", false, true, async (cwd, ctx) => {
+    await writeFiles(cwd, {
+      "api/main.py": "first = 1\n",
+      "packages/project/api/main.py": "first = 1\n",
+      [`packages/project/${reviewerModule.CONFIG_FILE}`]: JSON.stringify({
+        ...scriptReviewers,
+        additionalRoots: ["../.."],
+      }),
+    });
+    await headlessRepository(cwd, ctx);
+    Object.assign(ctx, { cwd: path.join(cwd, "packages", "project") });
+  });
+  vi.mocked(reviewFile).mockResolvedValue([]);
+  await writeFiles(environment.cwd, {
+    "api/main.py": "first = 2\n",
+    "packages/project/api/main.py": "first = 2\n",
+  });
+  await endTurn(environment);
+  expect(reviewedFiles()).toEqual(["../../api/main.py", "api/main.py"]);
+  expect(loggedWith("workspace.changed", "external_change")).toEqual([
+    expect.objectContaining({ count: 1 }),
+    expect.objectContaining({ count: 1 }),
+  ]);
+  await environment.emit("session_shutdown");
+});
+
+it.each([
+  { problem: "failing", moment: "start" },
+  { problem: "failing", moment: "turn" },
+  { problem: "slow", moment: "start" },
+  { problem: "slow", moment: "turn" },
+] as const)(
+  "keeps scanning the other repositories next to one $problem at $moment",
+  async ({ problem, moment }) => {
+    const broken = await siblingRepository();
+    const healthy = await siblingRepository();
+    const prototype = changeEvidence.WorkspaceChanges.prototype;
+    const original = Object.getOwnPropertyDescriptor(prototype, "files")
+      ?.value as changeEvidence.WorkspaceChanges["files"];
+    let breaking = moment === "start";
+    const files = vi
+      .spyOn(prototype, "files")
+      .mockImplementation(async function (
+        this: changeEvidence.WorkspaceChanges,
+        signal,
+      ) {
+        if (!breaking || this.root !== broken)
+          return original.call(this, signal);
+        if (problem === "failing") throw new Error("git failed");
+        await new Promise((resolve) => {
+          signal.addEventListener("abort", resolve);
+        });
+        return ["api/main.py"];
+      });
+    const expire = AbortSignal.timeout.bind(AbortSignal);
+    const timeout = vi
+      .spyOn(AbortSignal, "timeout")
+      .mockImplementation(() => expire(1500));
+    const environment = await scanningWorkspace([broken, healthy]);
+    breaking = moment === "turn";
+    vi.mocked(reviewFile).mockResolvedValue([]);
+    for (const folder of [environment.cwd, broken, healthy])
+      await writeFiles(folder, { "api/main.py": "first = 2\n" });
+    await environment.emit("turn_end");
+    await vi.waitFor(
+      () => {
+        expect(loggedWith("workspace.changed", "scan_failed")).toHaveLength(1);
+      },
+      { timeout: 4000 },
+    );
+    expect(await settled(environment)).toBeUndefined();
+    const label = await sessionPath(environment.cwd, healthy);
+    expect(reviewedFiles()).toEqual([`${label}/api/main.py`, "api/main.py"]);
+    files.mockRestore();
+    timeout.mockRestore();
+    if (moment === "turn") {
+      await endTurn(environment);
+      expect(reviewFile).toHaveBeenCalledTimes(3);
+    }
+    await environment.emit("session_shutdown");
+  },
+);
+
+it("keeps the sibling baselines across a tree change and renews them for another session", async () => {
+  const sibling = await siblingRepository();
+  const capture = vi.spyOn(changeEvidence, "captureBaseline");
+  const captures = (): number =>
+    capture.mock.calls.filter(([root]) => root === sibling).length;
+  const environment = await scanningWorkspace([sibling]);
+  expect(captures()).toBe(1);
+  vi.mocked(reviewFile).mockResolvedValue([]);
+  await writeFiles(sibling, { "api/main.py": "first = 1\nnext = 2\n" });
+  await environment.emit("session_before_tree");
+  await environment.emit("session_tree");
+  expect(captures()).toBe(1);
+  await endTurn(environment);
+  expect(reviewFile).not.toHaveBeenCalled();
+  await writeFiles(sibling, { "api/main.py": "first = 1\nnext = 3\n" });
+  await endTurn(environment);
+  expect(vi.mocked(reviewFile).mock.calls[0]?.[0].changes).toEqual({
+    status: "available",
+    hunks: [{ start: 2, added: 1, removed: [] }],
+  });
+
+  environment.activateStatsJournal("resumed-session");
+  await environment.emit("session_start", { reason: "resume" });
+  expect(captures()).toBe(2);
+  await writeFiles(sibling, {
+    "api/main.py": "first = 1\nnext = 3\nlast = 4\n",
+  });
+  await endTurn(environment);
+  expect(vi.mocked(reviewFile).mock.calls[1]?.[0].changes).toEqual({
+    status: "available",
+    hunks: [{ start: 3, added: 1, removed: [] }],
+  });
+  await environment.emit("session_shutdown");
+  capture.mockRestore();
+});
+
+it("captures nothing for a sibling whose session ended while its root was checked", async () => {
+  const sibling = await siblingRepository();
+  const environment = await scanningWorkspace([sibling]);
+  const paused = Promise.withResolvers<string>();
+  const entered = Promise.withResolvers<null>();
+  const toplevel = vi
+    .spyOn(changeEvidence, "gitToplevel")
+    .mockImplementationOnce(() => {
+      entered.resolve(null);
+      return paused.promise;
+    });
+  const capture = vi.spyOn(changeEvidence, "captureBaseline");
+  environment.activateStatsJournal("ended-session");
+  const starting = environment.emit("session_start", { reason: "new" });
+  await entered.promise;
+  await environment.emit("session_shutdown");
+  paused.resolve(sibling);
+  await starting;
+  expect(capture.mock.calls.map(([root]) => root)).not.toContain(sibling);
+  toplevel.mockRestore();
+  capture.mockRestore();
+  await environment.emit("turn_end");
+  expect(reviewFile).not.toHaveBeenCalled();
+});
+
+it("drops a turn scan whose last file is read after a newer session starts", async () => {
+  const environment = await scanningWorkspace([]);
+  const file = path.join(
+    await fsPromises.realpath(environment.cwd),
+    "api",
+    "main.py",
+  );
+  await writeFiles(environment.cwd, { "api/main.py": "first = 2\n" });
+  const reads = sourceReadCalls.get(file) ?? 0;
+  const paused = Promise.withResolvers<null>();
+  sourceReadPauses.set(file, [paused.promise]);
+  await environment.emit("turn_end");
+  await vi.waitFor(() => {
+    expect(sourceReadCalls.get(file)).toBe(reads + 1);
+  });
+  await environment.emit("session_start");
+  paused.resolve(null);
+  expect(await settled(environment)).toBeUndefined();
+  expect(reviewFile).not.toHaveBeenCalled();
+  expect(lifecycleLog).not.toHaveBeenCalledWith(
+    "workspace.changed",
+    expect.anything(),
+  );
+  await environment.emit("session_shutdown");
+});
+
+it("reviews an edit in a configured folder outside Git against its state before the edit", async () => {
+  const folder = await fsPromises.mkdtemp(
+    path.join(tmpdir(), "pair-programmer-plain-"),
+  );
+  directories.push(folder);
+  await writeFiles(folder, {
+    "feature.ts": "first = 1\n",
+    [reviewerModule.CONFIG_FILE]: JSON.stringify({
+      reviewers: [
+        {
+          model: "current",
+          prompt: "Review the folder",
+          include: ["*.ts"],
+          exclude: [],
+        },
+      ],
+    }),
+  });
+  const environment = await setup();
+  vi.mocked(reviewFile).mockResolvedValue([]);
+  await editOutside(
+    environment,
+    path.join(folder, "feature.ts"),
+    "first = 1\nnext = 2\n",
+  );
+  await advanceReviews(() => {
+    expect(reviewFile).toHaveBeenCalledOnce();
+  });
+  expect(vi.mocked(reviewFile).mock.calls[0]?.[0].changes).toEqual({
+    status: "available",
+    hunks: [{ start: 2, added: 1, removed: [] }],
+  });
+  await environment.emit("session_shutdown");
+});

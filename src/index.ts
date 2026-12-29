@@ -59,6 +59,7 @@ const WAKE_COALESCE_MS = 250;
 const SETTLE_TIMEOUT_MS = 180_000;
 const SETTLE_POLL_MS = 100;
 const MAX_EXTERNAL_CHANGES = 20;
+const SIBLING_SCAN_TIMEOUT_MS = 5000;
 const STATUS_POLL_MS = 250;
 const MAX_SCANNED_BYTES = 1_000_000;
 const EXTENSION_PATH = fileURLToPath(import.meta.url);
@@ -74,6 +75,7 @@ const DecisionParameters = Type.Object({
 });
 
 interface Checkout {
+  /** Folder the baseline covers: the Git root for `additionalRoots`. */
   root: string;
   baseline?: Promise<TaskBaseline | undefined>;
   capture: AbortController;
@@ -85,9 +87,13 @@ interface ReviewLocation {
   externalFolder: string | undefined;
 }
 
-interface ReviewScope {
-  checkoutFile: string;
+interface CheckoutScope {
   setup: SessionSetup;
+  repository: string;
+}
+
+interface ReviewScope extends CheckoutScope {
+  checkoutFile: string;
 }
 
 interface ReviewTarget extends ReviewLocation, ReviewScope {
@@ -266,7 +272,8 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
   let shared: SharedReviewers;
   let requestedRoot = process.cwd();
   let root = process.cwd();
-  let workspace: WorkspaceChanges | undefined;
+  let workspaces: readonly WorkspaceChanges[] = [];
+  /** Revisions already seen, keyed by full path across every repository. */
   const observed = new Map<string, string>();
   let scanning = Promise.resolve();
   let releaseChildren: (() => void) | undefined;
@@ -639,6 +646,12 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
     return job.checkout === undefined ? baseline : await job.checkout.baseline;
   }
 
+  function baselineFileOf(job: ReviewJob): string {
+    return job.checkout === undefined
+      ? job.checkoutFile
+      : posixRelative(job.checkout.root, job.fullPath);
+  }
+
   /** Reviewers with file tools run at the root of the file's repository. */
   async function reviewLocation(
     job: ReviewJob,
@@ -664,7 +677,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
       source: job.source,
       changes: await lineChanges(
         await baselineOf(job),
-        job.checkoutFile,
+        baselineFileOf(job),
         job.source,
         signal,
       ),
@@ -694,7 +707,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
           finding,
           evidence: await buildChangeEvidence(
             await baselineOf(job),
-            job.checkoutFile,
+            baselineFileOf(job),
             job.source,
             finding.line,
             finding.quote,
@@ -806,7 +819,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
       let checkout: Checkout | undefined;
       if (target.externalFolder !== undefined) {
         if (session !== generation || version !== versions.get(file)) return;
-        checkout = checkoutOf(scope.setup, ctx, fullPath);
+        checkout = checkoutOf(scope, ctx, fullPath);
         if (checkout === undefined) {
           store.discardStale(file, "missing");
           return;
@@ -820,7 +833,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
       )
         return;
       const revision = revisionOf(source);
-      observed.set(file, revision);
+      observed.set(fullPath, revision);
       reviewedInProcess().set(fullPath, revision);
       store.discardStale(file, revision);
       const host = hostOf(ctx);
@@ -870,8 +883,17 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
     );
   }
 
+  function checkoutAt(directory: string): Checkout {
+    return (
+      checkouts.get(directory) ?? {
+        root: directory,
+        capture: new AbortController(),
+      }
+    );
+  }
+
   function checkoutOf(
-    setup: SessionSetup,
+    { setup, repository }: CheckoutScope,
     ctx: ExtensionContext,
     editedFile?: string,
   ): Checkout | undefined {
@@ -891,14 +913,12 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
       }
       return undefined;
     }
-    let checkout = checkouts.get(setup.root);
-    if (checkout === undefined) {
-      checkout = {
-        root: setup.root,
-        capture: new AbortController(),
-      };
-      checkouts.set(setup.root, checkout);
-    }
+    // A configuration in a subfolder shares the baseline of its whole repository.
+    const checkout =
+      checkouts.get(setup.root) ??
+      checkouts.get(repository) ??
+      checkoutAt(setup.root);
+    checkouts.set(setup.root, checkout);
     return checkout;
   }
 
@@ -927,11 +947,23 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
       : { file, fullPath, externalFolder: undefined };
   }
 
+  async function checkoutScope(folder: string): Promise<CheckoutScope> {
+    const setup = await loadSetup(folder, shared);
+    return { setup, repository: (await gitRoot(setup.root)) ?? setup.root };
+  }
+
   async function reviewScope(target: ReviewLocation): Promise<ReviewScope> {
     if (target.externalFolder === undefined)
-      return { setup: sessionSetup, checkoutFile: target.file };
-    const setup = await loadSetup(target.externalFolder, shared);
-    return { setup, checkoutFile: posixRelative(setup.root, target.fullPath) };
+      return {
+        setup: sessionSetup,
+        repository: root,
+        checkoutFile: target.file,
+      };
+    const scope = await checkoutScope(target.externalFolder);
+    return {
+      ...scope,
+      checkoutFile: posixRelative(scope.setup.root, target.fullPath),
+    };
   }
 
   async function captureCheckout(
@@ -950,7 +982,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
   ): Promise<undefined> {
     const folder = await existingFolder(requested);
     if (inSession(folder)) return undefined;
-    const checkout = checkoutOf(await loadSetup(folder, shared), ctx);
+    const checkout = checkoutOf(await checkoutScope(folder), ctx);
     if (checkout === undefined) return undefined;
     checkout.baseline ??= captureCheckout(checkout);
     await checkout.baseline;
@@ -971,7 +1003,7 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
   }
 
   function disposeCheckouts(): void {
-    for (const checkout of checkouts.values()) {
+    for (const checkout of new Set(checkouts.values())) {
       checkout.capture.abort();
       const captured = checkout.baseline;
       void (async () => {
@@ -1128,9 +1160,10 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
       );
     }
     requireInChildren(ctx);
-    await assessBaseline(event, ctx, session);
-    if (session !== generation) return;
-    await watchWorkspace(session);
+    // Drops the previous session's checkouts before its first await, so the
+    // sibling baselines captured next to it belong to this session.
+    const assessed = assessBaseline(event, ctx, session);
+    await Promise.all([assessed, watchWorkspaces(session)]);
   }
 
   function reportSetup(setup: SessionSetup, ctx: ExtensionContext): void {
@@ -1190,13 +1223,23 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
     );
   }
 
+  /** A slow sibling repository must not hold up the session or the others. */
+  function scanSignal(repository: string, signal: AbortSignal): AbortSignal {
+    return repository === root
+      ? signal
+      : AbortSignal.any([signal, AbortSignal.timeout(SIBLING_SCAN_TIMEOUT_MS)]);
+  }
+
   async function workspaceRevisions(
     changes: WorkspaceChanges,
     signal: AbortSignal,
   ): Promise<Map<string, string>> {
     const revisions = new Map<string, string>();
     for (const file of await changes.files(signal)) {
+      signal.throwIfAborted();
       const fullPath = path.join(changes.root, file);
+      // The session project can be a subfolder of a repository it lists.
+      if (changes.root !== root && inSession(fullPath)) continue;
       try {
         const info = await stat(fullPath);
         if (info.isFile() && info.size <= MAX_SCANNED_BYTES)
@@ -1208,18 +1251,52 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
     return revisions;
   }
 
-  async function watchWorkspace(session: number): Promise<void> {
-    workspace = undefined;
+  async function watchWorkspaces(session: number): Promise<void> {
+    workspaces = [];
     observed.clear();
+    const watched = await Promise.all([
+      watchWorkspace(root, session),
+      ...[...shared.roots].map((directory) => watchSibling(directory, session)),
+    ]);
+    if (session === generation)
+      workspaces = watched.filter((changes) => changes !== undefined);
+  }
+
+  async function watchSibling(
+    directory: string,
+    session: number,
+  ): Promise<WorkspaceChanges | undefined> {
+    if (
+      inSession(directory) ||
+      !(await isRepositoryRoot(directory)) ||
+      session !== generation
+    )
+      return undefined;
+    const checkout = checkoutAt(directory);
+    checkouts.set(directory, checkout);
+    checkout.baseline ??= captureCheckout(checkout);
+    const [changes] = await Promise.all([
+      watchWorkspace(directory, session),
+      checkout.baseline,
+    ]);
+    return changes;
+  }
+
+  async function watchWorkspace(
+    repository: string,
+    session: number,
+  ): Promise<WorkspaceChanges | undefined> {
     const controller = new AbortController();
     controllers.set(controller, "");
     try {
-      const changes = await WorkspaceChanges.open(root, controller.signal);
-      if (changes === undefined) return;
-      const revisions = await workspaceRevisions(changes, controller.signal);
-      if (session !== generation) return;
-      workspace = changes;
-      for (const [file, revision] of revisions) observed.set(file, revision);
+      const signal = scanSignal(repository, controller.signal);
+      const changes = await WorkspaceChanges.open(repository, signal);
+      if (changes === undefined) return undefined;
+      const revisions = await workspaceRevisions(changes, signal);
+      if (session !== generation) return undefined;
+      for (const [file, revision] of revisions)
+        observed.set(path.join(repository, file), revision);
+      return changes;
     } catch {
       if (session === generation) {
         logger?.log("workspace.changed", {
@@ -1227,29 +1304,31 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
           reasonCode: "scan_failed",
         });
       }
+      return undefined;
     } finally {
       controllers.delete(controller);
     }
   }
 
   async function scanWorkspace(
+    changes: WorkspaceChanges,
     ctx: ExtensionContext,
     session: number,
   ): Promise<void> {
-    const changes = workspace;
-    if (changes === undefined || session !== generation) return;
     const controller = new AbortController();
     controllers.set(controller, "");
     try {
-      const revisions = await workspaceRevisions(changes, controller.signal);
+      const revisions = await workspaceRevisions(
+        changes,
+        scanSignal(changes.root, controller.signal),
+      );
       if (session !== generation) return;
       const reviewed = reviewedInProcess();
       const changed = [...revisions].filter(([file, revision]) => {
-        const unseen = observed.get(file) !== revision;
-        observed.set(file, revision);
-        return (
-          unseen && reviewed.get(path.join(changes.root, file)) !== revision
-        );
+        const fullPath = path.join(changes.root, file);
+        const unseen = observed.get(fullPath) !== revision;
+        observed.set(fullPath, revision);
+        return unseen && reviewed.get(fullPath) !== revision;
       });
       if (changed.length === 0) return;
       const bulk = changed.length > MAX_EXTERNAL_CHANGES;
@@ -1259,13 +1338,18 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
         count: changed.length,
       });
       if (bulk) {
+        const repository =
+          posixRelative(root, changes.root) || path.basename(root);
         ctx.ui.notify(
-          `Pair Programmer skipped ${String(changed.length)} files changed outside write and edit: it reviews at most ${String(MAX_EXTERNAL_CHANGES)} at once.`,
+          terminalLabel(
+            `Pair Programmer skipped ${String(changed.length)} files changed outside write and edit in ${repository}: it reviews at most ${String(MAX_EXTERNAL_CHANGES)} per repository at once.`,
+          ),
           "warning",
         );
         return;
       }
-      for (const [file] of changed) track(path.join(requestedRoot, file), ctx);
+      const base = changes.root === root ? requestedRoot : changes.root;
+      for (const [file] of changed) track(path.join(base, file), ctx);
     } catch {
       if (session === generation) {
         logger?.log("workspace.changed", {
@@ -1399,7 +1483,10 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
     const previous = scanning;
     scanning = (async () => {
       await previous;
-      await scanWorkspace(ctx, session);
+      if (session !== generation) return;
+      await Promise.all(
+        workspaces.map((changes) => scanWorkspace(changes, ctx, session)),
+      );
     })();
   });
 

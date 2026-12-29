@@ -82,7 +82,7 @@ export TYPESAFE_API_KEY="your-api-key"
 
 ## 🧭 Use
 
-Reviews are on by default. After each successful `write` or `edit`, reviewers run in the background. At the end of each turn, files changed another way, such as `sed -i` in `bash`, are reviewed too (in git repositories, up to 20 files per turn). The coding agent must accept or reject each finding with a reason. To check a finding, it can first read and search files with the built-in tools; every other tool stays blocked until it decides. Only accepted findings appear in your transcript.
+Reviews are on by default. After each successful `write` or `edit`, reviewers run in the background. At the end of each turn, files changed another way, such as `sed -i` in `bash`, are reviewed too (in git repositories, up to 20 files per repository and turn). The coding agent must accept or reject each finding with a reason. To check a finding, it can first read and search files with the built-in tools; every other tool stays blocked until it decides. Only accepted findings appear in your transcript.
 
 Pi subagents started with [pi-subagents](https://github.com/nicobailon/pi-subagents) load the extension too, whatever their working directory. Sessions without a UI, such as subagents and `pi -p`, wait for running reviews before they finish, so findings are always decided.
 
@@ -143,7 +143,9 @@ The same patterns apply independently in the session project and each listed Git
 
 **Local rules win.** For an external `write` or `edit`, the nearest configuration from the file's folder up to its Git root replaces the shared reviewers. An empty list, an exclusion, or an invalid local configuration never falls back to the session's reviewers. Only the session configuration can add roots.
 
-Without a local configuration or an entry in `additionalRoots`, external edits stay unreviewed. The first successful edit warns once per checkout (per folder outside Git). The default reviewer never applies there. The end-of-turn scan for shell changes still covers only the session project.
+Without a local configuration or an entry in `additionalRoots`, external edits stay unreviewed. The first successful edit warns once per checkout (per folder outside Git). The default reviewer never applies there.
+
+The end-of-turn scan for shell changes covers the session project and every Git root listed in `additionalRoots`, compared with their state when the session started. It does not cover other checkouts, even those with a local configuration.
 
 Use `/pair-coverage` to see which checkouts share the session's reviewers and which have their own. Use `/pair-coverage ../app/src/main.ts` to check an existing file without starting a review. RPC clients receive the report as a notification.
 
