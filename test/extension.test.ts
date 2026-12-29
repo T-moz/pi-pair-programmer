@@ -4915,6 +4915,93 @@ it("applies one reviewer list independently in the session and each additional r
   await environment.emit("session_shutdown");
 });
 
+it("runs only reviewers with file tools at the root of the reviewed file's repository", async () => {
+  const reviewers = [["read", "grep"], undefined].map((tools) => ({
+    model: "current",
+    prompt: tools === undefined ? "Without tools" : "With file tools",
+    include: ["**/*.ts"],
+    exclude: [],
+    tools,
+  }));
+  const local = JSON.stringify({ reviewers });
+  const shared = await otherCheckout(local);
+  await fsPromises.rm(path.join(shared, reviewerModule.CONFIG_FILE));
+  const nested = await otherCheckout(local);
+  await fsPromises.rename(
+    path.join(nested, reviewerModule.CONFIG_FILE),
+    path.join(nested, "app", reviewerModule.CONFIG_FILE),
+  );
+  const plain = await otherCheckout(local);
+  await fsPromises.rm(path.join(plain, ".git"), { recursive: true });
+  await fsPromises.rename(
+    path.join(plain, reviewerModule.CONFIG_FILE),
+    path.join(plain, "app", "src", reviewerModule.CONFIG_FILE),
+  );
+  const environment = await setup("pi", false, false, async (cwd, ctx) => {
+    await fsPromises.mkdir(path.join(cwd, "app", "src"), { recursive: true });
+    Object.assign(ctx, { cwd: path.join(cwd, "app") });
+    await fsPromises.writeFile(
+      path.join(cwd, reviewerModule.CONFIG_FILE),
+      JSON.stringify({
+        additionalRoots: [await sessionPath(cwd, shared)],
+        reviewers,
+      }),
+    );
+    await fsPromises.mkdir(path.join(cwd, ".git"));
+  });
+  const session = environment.cwd;
+  const sessionFolder = path.join(session, "app");
+  vi.mocked(reviewFile).mockResolvedValue([]);
+  let revision = 0;
+  const review = async (
+    folder: string,
+  ): Promise<{ displayed: string; requests: unknown }> => {
+    vi.mocked(reviewFile).mockClear();
+    const file = path.join(folder, "app", "src", "feature.ts");
+    revision += 1;
+    await editOutside(
+      environment,
+      file,
+      `export const id = ${String(revision)};\n`,
+    );
+    await advanceReviews(() => {
+      expect(reviewFile).toHaveBeenCalledTimes(2);
+    });
+    return {
+      displayed: await sessionPath(session, file),
+      requests: Object.fromEntries(
+        vi
+          .mocked(reviewFile)
+          .mock.calls.map(([{ prompt, cwd, file: shown }]) => [
+            prompt,
+            { cwd, file: shown },
+          ]),
+      ),
+    };
+  };
+  for (const [folder, root, file] of [
+    [session, session, "app/src/feature.ts"],
+    [shared, shared, "app/src/feature.ts"],
+    [nested, nested, "app/src/feature.ts"],
+    [plain, path.join(plain, "app", "src"), "feature.ts"],
+  ] as const) {
+    const { displayed, requests } = await review(folder);
+    expect(requests).toEqual({
+      "With file tools": { cwd: await fsPromises.realpath(root), file },
+      "Without tools": { cwd: sessionFolder, file: displayed },
+    });
+  }
+  await fsPromises.rm(path.join(session, ".git"), { recursive: true });
+  const { requests } = await review(session);
+  expect(requests).toMatchObject({
+    "With file tools": {
+      cwd: await fsPromises.realpath(session),
+      file: "app/src/feature.ts",
+    },
+  });
+  await environment.emit("session_shutdown");
+});
+
 it("uses shared globs and the other repository's baseline until a local config takes precedence", async () => {
   const other = await otherCheckout(otherReviewers);
   const config = path.join(other, reviewerModule.CONFIG_FILE);

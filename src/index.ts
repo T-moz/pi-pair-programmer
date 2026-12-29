@@ -42,10 +42,12 @@ import {
 import { ReviewStore, type Finding } from "./review-store.js";
 import {
   CONFIG_FILE,
+  gitRoot,
   isRepositoryRoot,
   loadReviewers,
   matchingReviewers,
   reviewerKey,
+  usesFileTools,
   type ReviewerConfig,
   type SessionSetup,
   type SharedReviewers,
@@ -637,6 +639,17 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
     return job.checkout === undefined ? baseline : await job.checkout.baseline;
   }
 
+  /** Reviewers with file tools run at the root of the file's repository. */
+  async function reviewLocation(
+    job: ReviewJob,
+  ): Promise<{ cwd: string; file: string }> {
+    if (!usesFileTools(job.reviewer.tools ?? []))
+      return { cwd: job.cwd, file: job.file };
+    const configured = job.checkout?.root ?? root;
+    const cwd = (await gitRoot(path.dirname(job.fullPath))) ?? configured;
+    return { cwd, file: posixRelative(cwd, job.fullPath) };
+  }
+
   async function runJob(
     job: ReviewJob,
     signal: AbortSignal,
@@ -645,10 +658,9 @@ export default function pairProgrammer(pi: ExtensionAPI): void {
   ): Promise<ReviewOutcome> {
     const proposed = await reviewFile({
       host: job.host,
-      cwd: job.cwd,
+      ...(await reviewLocation(job)),
       model: job.model,
       prompt: job.reviewer.prompt,
-      file: job.file,
       source: job.source,
       changes: await lineChanges(
         await baselineOf(job),

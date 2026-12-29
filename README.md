@@ -149,19 +149,25 @@ Use `/pair-coverage` to see which checkouts share the session's reviewers and wh
 
 ### Reviewer tools
 
-Reviewers have no tools by default. To let a reviewer look things up, such as current library APIs, add an optional `tools` list. For now, the only supported tool is `web_search`:
+Reviewers have no tools by default: each one sees only the changed file. Add an optional `tools` list to let a reviewer check more, either the rest of the repository or the web:
 
 ```json
 {
   "model": "current",
-  "prompt": "Does this code use a deprecated or nonexistent library API?",
+  "prompt": "Does this change add an export that nothing in the repository uses?",
   "include": ["**/*.ts"],
   "exclude": [],
-  "tools": ["web_search"]
+  "tools": ["read", "grep", "find", "ls"]
 }
 ```
 
-OMP has `web_search` built in. Pi does not, so it needs an extension that registers a `web_search` tool, such as [pi-web-access](https://www.npmjs.com/package/pi-web-access). A reviewer with tools on Pi loads your installed extensions, but it can only use the tools you list. Reviews that search take longer and cost more.
+- **File tools:** `read`, `grep`, `find` and `ls` let a reviewer check other files before it reports something. It runs at the root of the reviewed file's repository, including for files in other checkouts. Findings still point to the reviewed file. On OMP, `find` and `ls` both become `glob`.
+- **`web_search`:** lets a reviewer look up facts such as current library APIs. OMP has it built in. Pi needs an extension that registers it, such as [pi-web-access](https://www.npmjs.com/package/pi-web-access), so only these reviewers load your installed extensions. They can still only use the tools you list.
+
+Reviewers never get `bash`, `edit` or `write`. Reviews that use tools take longer and cost more, and every review stops after 90 seconds. Give tools only to reviewers that need them.
+
+> [!WARNING]
+> File tools are read-only, but not confined to the repository: like your coding agent, a reviewer can open any file your account can read, including `.env` files, and what it reads goes to the reviewer's model provider. To keep it from sending files anywhere else, a reviewer cannot combine file tools with `web_search`, and its file tools cannot open URLs on OMP.
 
 > [!TIP]
 > Diagnostics stay in files, never the terminal: OMP uses its native logs; Pi uses `~/.pi/agent/logs/pair-programmer/` (or `$PI_CODING_AGENT_DIR/logs/pair-programmer/`).

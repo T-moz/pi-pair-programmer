@@ -5,9 +5,15 @@ import { minimatch } from "minimatch";
 import { z } from "zod";
 import { gitToplevel } from "./change-evidence.js";
 
+const FILE_TOOLS = ["read", "grep", "find", "ls"] as const;
+
 /** Tools a reviewer may be granted. Each one must be read-only. */
-export const REVIEWER_TOOLS = ["web_search"] as const;
+export const REVIEWER_TOOLS = ["web_search", ...FILE_TOOLS] as const;
 export type ReviewerTool = (typeof REVIEWER_TOOLS)[number];
+
+export function usesFileTools(tools: readonly ReviewerTool[]): boolean {
+  return FILE_TOOLS.some((tool) => tools.includes(tool));
+}
 
 export interface ReviewerConfig {
   model: string;
@@ -116,6 +122,10 @@ const ReviewerSchema = z.strictObject({
     .refine((tools) => new Set(tools).size === tools.length, {
       message: "must not repeat a tool",
     })
+    .refine((tools) => !tools.includes("web_search") || !usesFileTools(tools), {
+      message:
+        "must not combine web_search with file tools, because a search could send file contents out",
+    })
     .optional(),
 });
 const AdditionalRoot = z
@@ -154,7 +164,7 @@ export async function isRepositoryRoot(directory: string): Promise<boolean> {
   }
 }
 
-async function gitRoot(start: string): Promise<string | undefined> {
+export async function gitRoot(start: string): Promise<string | undefined> {
   let directory = start;
   while (!(await exists(path.join(directory, ".git")))) {
     const parent = path.dirname(directory);
